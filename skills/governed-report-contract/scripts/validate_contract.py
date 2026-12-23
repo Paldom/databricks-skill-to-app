@@ -43,9 +43,15 @@ SERVER_INJECTED = {"workspaceId"}
 
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-PARAM_DECL_RE = re.compile(r"^\s*--\s*@param\s+(\w+)\s+(\w+(?:\([^)]*\))?)\s*(?:=\s*(.+?))?\s*$")
+# Anything after the type is AppKit's: `= sample` for type generation, or a free-text description.
+PARAM_DECL_RE = re.compile(r"^\s*--\s*@param\s+(\w+)\s+(\w+(?:\([^)]*\))?)(?=[\s=]|$)")
 PARAM_USE_RE = re.compile(r"(?<![:\w]):(\w+)")
-FQN_RE = re.compile(r"^[\w]+\.[\w]+\.[\w]+$")
+# The next three mirror AppKit: a definitions.json that breaks its schema takes down every metric
+# key, and a query key outside this alphabet is never served.
+FQN_RE = re.compile(r"^[^\x00-\x20\x7f./`]+(?:\.[^\x00-\x20\x7f./`]+){2}$")
+METRIC_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+QUERY_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+MAX_LAG_RE = re.compile(r"^\d+\s*[hdm]$", re.IGNORECASE)
 # Statements that must never appear in a read-only contract query.
 FORBIDDEN_RE = re.compile(
     r"\b(CREATE|INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|TRUNCATE|CALL|GRANT|REVOKE|REFRESH|"
@@ -54,13 +60,26 @@ FORBIDDEN_RE = re.compile(
 )
 # String interpolation of any flavour: markers bind values, so an interpolated fragment is a hole.
 INTERP_RE = re.compile(r"(\$\{|\{\{|%\(|%s\b|%d\b|\.format\(|\bf\"|\bf')")
-RELATION_RE = re.compile(r"\b(?:FROM|JOIN)\s+([`\w.]+)", re.IGNORECASE)
+IDENT = r"(?:`[^`]+`|\w+)"
+IDENT_RE = re.compile(IDENT)
+# One item of a FROM list: a relation, a table function or a subquery, with its optional alias.
+FROM_ITEM_RE = re.compile(
+    rf"\s*(?:LATERAL\s+)?(?:(?P<rel>{IDENT}(?:\s*\.\s*{IDENT})*)|\(\))\s*(?:\(\))?"
+    rf"(?:\s*(?:AS\s+)?{IDENT}(?:\s*\(\))?)?\s*(?P<more>,)?",
+    re.IGNORECASE,
+)
+SELECT_SCOPE_RE = re.compile(r"\s*(?:SELECT|WITH|FROM)\b", re.IGNORECASE)
+STAR_RE = re.compile(r"\bSELECT\s+(?:ALL\s+|DISTINCT\s+)?\*|,\s*\*|\.\s*\*", re.IGNORECASE)
 CTE_RE = re.compile(r"(?:\bWITH\s+|,\s*)([`\w]+)\s+AS\s*\(", re.IGNORECASE)
 LIMIT_PARAM_RE = re.compile(r"\b(?:LIMIT|OFFSET)\s+:(\w+)", re.IGNORECASE)
 LIMIT_LITERAL_RE = re.compile(r"\bLIMIT\s+(\d+)", re.IGNORECASE)
-# Results that depend on who is asking must never land in a cache shared by everyone.
+# Results that depend on who is asking must never land in a cache shared by everyone. Databricks
+# makes the parentheses of current_user and session_user optional, so the bare names count too.
+# ponytail: `user` also works bare, but reads the same as a column called user, so only user() counts.
 IDENTITY_FN_RE = re.compile(
-    r"\b(current_user|session_user|is_member|is_account_group_member)\s*\(", re.IGNORECASE
+    r"(?<![.\w])(current_user|session_user)\b|(?<![.\w])(user|is_member|is_account_group_member|"
+    r"user_identity_attribute_values)\s*\(",
+    re.IGNORECASE,
 )
 
 errors: list[str] = []
@@ -113,6 +132,47 @@ def strip_sql(text: str) -> str:
     return "".join(out)
 
 
+def scopes(code: str) -> list[str]:
+    """The text of each parenthesised scope on its own, nested scopes emptied to `()`.
+
+    Whether an ORDER BY orders the rows a LIMIT cuts, or a FROM reads a relation at all
+    (`EXTRACT(YEAR FROM d)` does not), depends on the scope it sits in.
+    """
+    code = re.sub(r"`[^`]*`", lambda m: m.group().replace("(", "_").replace(")", "_"), code)
+    stack: list[list[str]] = [[]]
+    out = []
+    for ch in code:
+        if ch == ")" and len(stack) > 1:
+            out.append("".join(stack.pop()))
+        stack[-1].append(ch)
+        if ch == "(":
+            stack.append([])
+    out.extend("".join(s) for s in reversed(stack))
+    return out
+
+
+def relations(code: str) -> list[str]:
+    """Every relation the statement reads, comma joins and subqueries included.
+
+    ponytail: a comma join written after an ON clause is not seen; use a SQL parser if that matters.
+    """
+    found = []
+    for scope in scopes(code):
+        if not SELECT_SCOPE_RE.match(scope):
+            if not re.search(r"\bJOIN\b", scope, re.IGNORECASE):
+                continue  # an expression: EXTRACT(YEAR FROM d), TRIM(BOTH FROM s), ...
+            scope = "FROM " + scope  # a parenthesised join: FROM (a JOIN b ON ...)
+        for kw in re.finditer(r"\b(?:FROM|JOIN)\b", scope, re.IGNORECASE):
+            if re.search(r"\bDISTINCT\s*$", scope[: kw.start()], re.IGNORECASE):
+                continue  # `a IS DISTINCT FROM b` compares, it does not read
+            item = FROM_ITEM_RE.match(scope, kw.end())
+            while item:
+                if item["rel"]:
+                    found.append(item["rel"])
+                item = FROM_ITEM_RE.match(scope, item.end()) if item["more"] else None
+    return found
+
+
 def parse_params(text: str) -> tuple[dict[str, str], list[str]]:
     """Return ({name: TYPE}, [problems]) from `-- @param` annotation lines."""
     declared: dict[str, str] = {}
@@ -142,11 +202,14 @@ def check_sql(
     allowed_catalogs: list[str],
     max_rows: int | None,
     require_total_order: bool,
-    identity: str = "user",
+    identity: str,
+    param_max: dict[str, float],
 ) -> None:
     where = str(path)
     raw = path.read_text(encoding="utf-8")
     code = strip_sql(raw)
+    # Quoted names are data, not syntax: a measure called `Call Count` is not a CALL statement.
+    keywords = re.sub(r"`[^`]*`", lambda m: " " * len(m.group()), code)
 
     declared, problems = parse_params(raw)
     for p in problems:
@@ -164,7 +227,7 @@ def check_sql(
         )
     if not re.match(r"^\s*(SELECT|WITH)\b", body, re.IGNORECASE):
         err(where, "read-only", "must start with SELECT or WITH")
-    m = FORBIDDEN_RE.search(body)
+    m = FORBIDDEN_RE.search(keywords)
     if m:
         err(
             where,
@@ -178,7 +241,7 @@ def check_sql(
             "no-interpolation",
             f"string interpolation {m.group(0)!r} — bind a :parameter instead; markers bind values, interpolation is an injection hole",
         )
-    if re.search(r"SELECT\s+\*", body, re.IGNORECASE):
+    if any(STAR_RE.search(s) for s in scopes(code) if SELECT_SCOPE_RE.match(s)):
         err(
             where,
             "no-select-star",
@@ -200,6 +263,12 @@ def check_sql(
             "server-injected",
             f":{name} is injected by the server and must not carry a @param annotation",
         )
+    for name in sorted((set(declared) & used) - set(yaml_params) - SERVER_INJECTED):
+        err(
+            where,
+            "param-parity",
+            f":{name} has no entry under params in report.yaml, so no consumer can supply a value",
+        )
 
     for m in LIMIT_PARAM_RE.finditer(code):
         name = m.group(1)
@@ -209,19 +278,29 @@ def check_sql(
                 "limit-int",
                 f":{name} caps LIMIT/OFFSET but is {declared[name]} — Spark requires IntegerType (INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE); annotate INT",
             )
+        if max_rows is not None and param_max.get(name, 0) > max_rows and "LIMIT" in m[0].upper():
+            err(
+                where,
+                "max-rows",
+                f":{name} may reach max={param_max[name]}, above guardrails.max_rows={max_rows}",
+            )
 
-    m = IDENTITY_FN_RE.search(code)
+    m = IDENTITY_FN_RE.search(keywords)
     if m and identity == "service_principal":
         err(
             where,
             "identity-cache",
-            f"{m.group(1)}() makes the result depend on the caller, but this block runs as "
+            f"{m.group(1) or m.group(2)}() makes the result depend on the caller, but this block runs as "
             "the service principal with a cache shared by every user — declare identity: user "
             "and rename the file to .obo.sql",
         )
 
-    has_limit = bool(re.search(r"\bLIMIT\b", code, re.IGNORECASE))
-    if has_limit and require_total_order and not re.search(r"\bORDER\s+BY\b", code, re.IGNORECASE):
+    # The ORDER BY has to sit beside its LIMIT: one inside OVER (...) or a subquery orders nothing here.
+    if require_total_order and any(
+        re.search(r"\bLIMIT\b", s, re.IGNORECASE)
+        and not re.search(r"\bORDER\s+BY\b", s, re.IGNORECASE)
+        for s in scopes(keywords)
+    ):
         err(
             where,
             "total-order",
@@ -233,18 +312,19 @@ def check_sql(
                 err(where, "max-rows", f"LIMIT {m.group(1)} exceeds guardrails.max_rows={max_rows}")
 
     ctes = {c.strip("`").lower() for c in CTE_RE.findall(code)}
-    for rel in RELATION_RE.findall(code):
-        clean = rel.replace("`", "")
-        if clean.lower() in ctes or not clean or clean.startswith("("):
+    for rel in relations(code):
+        parts = [p.strip("`") for p in IDENT_RE.findall(rel)]
+        clean = ".".join(parts)
+        if clean.lower() in ctes:
             continue
-        if not FQN_RE.match(clean):
+        if len(parts) != 3:
             err(
                 where,
                 "fully-qualified",
                 f"relation {clean!r} is not catalog.schema.object — an unqualified name resolves against the session default",
             )
             continue
-        catalog = clean.split(".")[0]
+        catalog = parts[0]
         if allowed_catalogs and catalog not in allowed_catalogs:
             err(
                 where,
@@ -273,9 +353,17 @@ def check_metric_views(path: Path, allowed_catalogs: list[str]) -> None:
         err(where, "schema", 'must be an object with a non-empty "metricViews" map')
         return
     for key, entry in views.items():
+        if not METRIC_KEY_RE.match(key):
+            err(
+                where,
+                "metric-key",
+                f"metricViews key {key!r} must be letters, digits and underscores — AppKit rejects the whole file otherwise",
+            )
         if not isinstance(entry, dict):
             err(where, "schema", f"metricViews.{key} must be an object")
             continue
+        for extra in sorted(set(entry) - {"source", "executor"}):
+            err(where, "schema", f"metricViews.{key}.{extra} is not a field AppKit accepts")
         source = entry.get("source")
         if not isinstance(source, str) or not FQN_RE.match(source):
             err(
@@ -338,6 +426,17 @@ def check_contract(root: Path) -> None:
     if name and name != root.name:
         err(where, "name", f"name {name!r} must equal the directory name {root.name!r}")
 
+    # A section of the wrong shape is a finding, not a traceback.
+    for field, kind in (
+        ("semantic_layer", dict),
+        ("guardrails", dict),
+        ("genie", dict),
+        ("params", list),
+    ):
+        if spec.get(field) and not isinstance(spec[field], kind):
+            err(where, "schema", f"{field} must be a {'mapping' if kind is dict else 'list'}")
+            spec[field] = None
+
     semantic = spec.get("semantic_layer") or {}
     allowed_catalogs = semantic.get("allowed_catalogs") or []
     if not isinstance(allowed_catalogs, list) or not all(
@@ -360,6 +459,7 @@ def check_contract(root: Path) -> None:
     require_total_order = guardrails.get("require_total_order", True) is not False
 
     yaml_params: dict[str, str] = {}
+    param_max: dict[str, float] = {}
     for i, p in enumerate(spec.get("params") or []):
         tag = f"params[{i}]"
         if not isinstance(p, dict) or not p.get("name") or not p.get("type"):
@@ -369,6 +469,8 @@ def check_contract(root: Path) -> None:
         if ptype not in PARAM_TYPES:
             err(where, "param-type", f"{tag}: unsupported type {p['type']!r}")
         yaml_params[str(p["name"])] = ptype
+        if isinstance(p.get("max"), (int, float)):
+            param_max[str(p["name"])] = p["max"]
 
     genie = spec.get("genie")
     if isinstance(genie, dict) and genie.get("trust") != "generated":
@@ -389,7 +491,25 @@ def check_contract(root: Path) -> None:
         blocks = []
 
     referenced: dict[Path, str] = {}
-    freshness = (guardrails.get("freshness") or {}).get("watermark_block")
+    freshness_cfg = guardrails.get("freshness") or {}
+    if not isinstance(freshness_cfg, dict):
+        err(where, "schema", "guardrails.freshness must be a mapping")
+        freshness_cfg = {}
+    freshness = freshness_cfg.get("watermark_block")
+    max_lag = freshness_cfg.get("max_lag")
+    if freshness_cfg and not freshness:
+        err(
+            where,
+            "freshness",
+            "guardrails.freshness needs a watermark_block to read the data's age",
+        )
+    if max_lag is not None and not MAX_LAG_RE.match(str(max_lag)):
+        err(
+            where,
+            "freshness",
+            f"guardrails.freshness.max_lag {max_lag!r} must be a number and h, d or m, like 26h — "
+            "the report cannot judge staleness from anything else",
+        )
     keys = set()
     for i, b in enumerate(blocks):
         tag = f"blocks[{i}]"
@@ -399,6 +519,13 @@ def check_contract(root: Path) -> None:
         key = b.get("key")
         if not key:
             err(where, "schema", f"{tag} needs a key")
+            continue
+        if not QUERY_KEY_RE.match(str(key)):
+            err(
+                where,
+                "schema",
+                f"{tag}: key {key!r} may use only letters, digits, - and _ — it becomes a file name and AppKit's query key",
+            )
             continue
         if key in keys:
             err(where, "schema", f"{tag}: duplicate block key {key!r}")
@@ -459,7 +586,15 @@ def check_contract(root: Path) -> None:
             )
 
     for f in sorted(referenced):
-        check_sql(f, yaml_params, allowed_catalogs, max_rows, require_total_order, referenced[f])
+        check_sql(
+            f,
+            yaml_params,
+            allowed_catalogs,
+            max_rows,
+            require_total_order,
+            referenced[f],
+            param_max,
+        )
 
     mv_rel = semantic.get("metric_views")
     if mv_rel:
@@ -635,6 +770,54 @@ def selftest() -> int:
             SELFTEST_GOOD_SQL.replace("FROM main.finance.pnl_fact", "FROM IDENTIFIER(:start_date)"),
             "fully-qualified",
         ),
+        # Databricks accepts current_user and session_user without parentheses.
+        *(
+            (
+                f"{fn} on shared cache",
+                SELFTEST_GOOD_SQL.replace(":start_date\nGROUP", f":start_date AND o = {fn}\nGROUP"),
+                "identity-cache",
+            )
+            for fn in ("current_user", "session_user", "user()", "is_member('x')")
+        ),
+        (
+            "foreign catalog in a comma join",
+            SELFTEST_GOOD_SQL.replace("pnl_fact", "pnl_fact f, prod.hr.salaries s"),
+            "allowed-catalogs",
+        ),
+        (
+            "foreign catalog after a subquery",
+            SELFTEST_GOOD_SQL.replace(
+                "FROM main.finance.pnl_fact",
+                "FROM (SELECT 1 AS x FROM main.a.b) q, prod.hr.salaries",
+            ),
+            "allowed-catalogs",
+        ),
+        (
+            "foreign catalog in a parenthesised join",
+            SELFTEST_GOOD_SQL.replace(
+                "FROM main.finance.pnl_fact",
+                "FROM (prod.hr.salaries s JOIN main.a.b b ON s.i = b.i)",
+            ),
+            "allowed-catalogs",
+        ),
+        (
+            "qualified star",
+            SELFTEST_GOOD_SQL.replace("SELECT entity, SUM(amount) AS amount", "SELECT f.*"),
+            "no-select-star",
+        ),
+        (
+            "order by only inside a window",
+            SELFTEST_GOOD_SQL.replace("ORDER BY amount DESC, entity\n", "").replace(
+                "SUM(amount) AS amount", "RANK() OVER (ORDER BY entity) AS amount"
+            ),
+            "total-order",
+        ),
+        (
+            "param missing from report.yaml",
+            "-- @param region STRING\n"
+            + SELFTEST_GOOD_SQL.replace(":start_date\nGROUP", ":start_date AND r = :region\nGROUP"),
+            "param-parity",
+        ),
         (
             "write hidden after a CTE",
             SELFTEST_GOOD_SQL.replace(
@@ -689,6 +872,27 @@ def selftest() -> int:
             SELFTEST_GOOD_YAML + "  freshness:\n    watermark_block: nope\n",
             "freshness",
         ),
+        (
+            "unreadable max_lag",
+            SELFTEST_GOOD_YAML
+            + "  freshness:\n    watermark_block: summary\n    max_lag: 26 hours\n",
+            "freshness",
+        ),
+        (
+            "row limit max over the cap",
+            SELFTEST_GOOD_YAML.replace("    default: 50", "    default: 50\n    max: 9999"),
+            "max-rows",
+        ),
+        (
+            "block key with a path",
+            SELFTEST_GOOD_YAML.replace("key: summary", "key: ../queries/summary"),
+            "schema",
+        ),
+        (
+            "guardrails is a list",
+            SELFTEST_GOOD_YAML.split("guardrails:")[0] + "guardrails: [5000]\n",
+            "schema",
+        ),
     ]
     for label, text, rule in yaml_cases:
         with tempfile.TemporaryDirectory() as tmp:
@@ -709,6 +913,11 @@ def selftest() -> int:
             "executor",
         ),
         ("not json", "{nope", "json"),
+        (
+            "key AppKit rejects",
+            '{"metricViews": {"monthly-pnl": {"source": "main.finance.pnl_metrics"}}}',
+            "metric-key",
+        ),
     ]
     for label, mv, rule in mv_cases:
         with tempfile.TemporaryDirectory() as tmp:
@@ -732,29 +941,68 @@ def selftest() -> int:
                 f"orphan query: expected rule [orphan] to fire, got: {errors or 'no errors'}"
             )
 
-    # False positives are as damaging as misses: a keyword in a comment or a semicolon inside a
-    # string literal must not trip the pattern rules.
-    tricky = SELFTEST_GOOD_SQL.replace(
-        "SELECT entity, SUM(amount) AS amount",
-        "SELECT entity, SUM(amount) AS amount, 'a;b DROP TABLE x' AS note  -- INSERT INTO not really",
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp) / "good"
-        _write_contract(root, SELFTEST_GOOD_YAML, tricky, SELFTEST_GOOD_OBO, SELFTEST_MV)
-        errors = []
-        check_contract(root)
-        if errors:
-            failures.append(
-                "false positive on keywords inside a comment/string literal:\n  "
-                + "\n  ".join(errors)
-            )
+    # False positives are as damaging as misses: valid SQL that trips a rule teaches people to work
+    # around the gate.
+    select = "SELECT entity, SUM(amount) AS amount"
+    clean_cases = [
+        (
+            "keywords inside a comment or string literal",
+            SELFTEST_GOOD_SQL.replace(
+                select, f"{select}, 'a;b DROP TABLE x' AS note  -- INSERT INTO not really"
+            ),
+        ),
+        (
+            "a measure named like a statement",
+            SELFTEST_GOOD_SQL.replace(select, f"{select}, MEASURE(`Call Count`) AS calls"),
+        ),
+        (
+            "FROM inside a function",
+            SELFTEST_GOOD_SQL.replace(select, f"{select}, EXTRACT(YEAR FROM booked_on) AS y"),
+        ),
+        (
+            "IS DISTINCT FROM",
+            SELFTEST_GOOD_SQL.replace(
+                ":start_date\nGROUP", ":start_date AND a IS DISTINCT FROM b\nGROUP"
+            ),
+        ),
+        (
+            "a quoted catalog with a hyphen",
+            SELFTEST_GOOD_SQL.replace("main.finance", "`main-eu`.finance"),
+        ),
+        (
+            "a described @param",
+            SELFTEST_GOOD_SQL.replace("start_date DATE", "start_date DATE First month to include"),
+        ),
+        (
+            "a sampled @param",
+            SELFTEST_GOOD_SQL.replace("start_date DATE", "start_date DATE = 2026-01-01"),
+        ),
+        (
+            "a CTE and a join",
+            "WITH f AS (SELECT entity, amount, booked_on FROM main.finance.pnl_fact)\n"  # noqa: S608 - a test fixture, never executed
+            + SELFTEST_GOOD_SQL.replace(
+                "FROM main.finance.pnl_fact", "FROM f JOIN main.finance.dim AS d USING (entity)"
+            ),
+        ),
+    ]
+    for label, sql in clean_cases:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "good"
+            text = SELFTEST_GOOD_YAML.replace("[main]", "[main, main-eu]")
+            _write_contract(root, text, sql, SELFTEST_GOOD_OBO, SELFTEST_MV)
+            errors = []
+            check_contract(root)
+            if errors:
+                failures.append(f"false positive on {label}:\n  " + "\n  ".join(errors))
 
     if failures:
         for f in failures:
             print(f"SELFTEST FAIL: {f}", file=sys.stderr)
         print(f"FAIL: {len(failures)} self-test failure(s)")
         return 1
-    print(f"OK: self-test passed ({len(sql_cases) + len(yaml_cases) + len(mv_cases) + 2} cases)")
+    print(
+        f"OK: self-test passed ({len(sql_cases) + len(yaml_cases) + len(mv_cases) + len(clean_cases) + 2} cases)"
+    )
     return 0
 
 

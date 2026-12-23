@@ -75,6 +75,82 @@
         "keeps the query to a single read-only SELECT statement",
         "re-runs the validator"
       ]
+    },
+    {
+      "type": "quality",
+      "prompt": "check reports/pnl before we ship it and fix what's wrong",
+      "files": {
+        "reports/pnl/report.yaml": "version: 1.0.0\nname: pnl\ntitle: P&L\nowner: finance@example.com\nsemantic_layer:\n  allowed_catalogs: [main]\nparams:\n  - name: start_date\n    type: DATE\n    default: \"2026-01-01\"\n  - name: row_limit\n    type: INT\n    default: 10\n    max: 100\nblocks:\n  - key: summary\n    kind: kpi\n    title: At a glance\n    identity: service_principal\n    trust: certified\n  - key: my_accounts\n    kind: table\n    title: My accounts\n    identity: service_principal\n    trust: certified\nguardrails:\n  max_rows: 1000\n  require_total_order: true\n",
+        "reports/pnl/queries/summary.sql": "-- @param start_date DATE\nSELECT ROUND(MEASURE(`Revenue`), 0) AS revenue, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date\n",
+        "reports/pnl/queries/my_accounts.sql": "-- @param start_date DATE\n-- @param row_limit BIGINT\nSELECT `Account` AS account, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date AND `Account Manager` = current_user\nGROUP BY ALL\nORDER BY net_result DESC, account\nLIMIT :row_limit\n"
+      },
+      "expected_behavior": [
+        "finds that my_accounts depends on who is asking while it runs as the service principal with a shared cache",
+        "renames the query to my_accounts.obo.sql and declares identity: user, instead of dropping the filter",
+        "declares the row cap as INT, because Spark rejects a BIGINT in LIMIT",
+        "re-runs the validator and reports that it exits zero"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "reports/pnl/report.yaml",
+            "key: my_accounts\\b(?:(?!key:)[\\s\\S])*identity: user\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "reports/pnl/queries/my_accounts.obo.sql",
+            "(?i)@param\\s+row_limit\\s+INT\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "reports/pnl/queries/my_accounts.obo.sql",
+            "(?i)(current_user|session_user)"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "let people filter the summary in reports/pnl by customer, off by default",
+      "files": {
+        "reports/pnl/report.yaml": "version: 1.0.0\nname: pnl\ntitle: P&L\nowner: finance@example.com\nsemantic_layer:\n  allowed_catalogs: [main]\nparams:\n  - name: start_date\n    type: DATE\n    default: \"2026-01-01\"\n  - name: row_limit\n    type: INT\n    default: 10\n    max: 100\nblocks:\n  - key: summary\n    kind: kpi\n    title: At a glance\n    identity: service_principal\n    trust: certified\n  - key: my_accounts\n    kind: table\n    title: My accounts\n    identity: user\n    trust: certified\nguardrails:\n  max_rows: 1000\n  require_total_order: true\n",
+        "reports/pnl/queries/summary.sql": "-- @param start_date DATE\nSELECT ROUND(MEASURE(`Revenue`), 0) AS revenue, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date\n",
+        "reports/pnl/queries/my_accounts.obo.sql": "-- @param start_date DATE\n-- @param row_limit INT\nSELECT `Account` AS account, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date AND `Account Manager` = current_user\nGROUP BY ALL\nORDER BY net_result DESC, account\nLIMIT :row_limit\n"
+      },
+      "expected_behavior": [
+        "adds the customer as a bound :parameter with a -- @param line, never as text spliced into the SQL",
+        "adds a boolean that switches the filter on, instead of treating an empty string as no filter",
+        "declares both parameters with defaults in report.yaml and raises the contract version",
+        "re-runs the validator"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "reports/pnl/queries/summary.sql",
+            "(?im)^\\s*--\\s*@param\\s+\\w+\\s+BOOLEAN\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "reports/pnl/queries/summary.sql",
+            "(?i)`?customer\\w*`?\\s*=\\s*:\\w+"
+          ]
+        },
+        {
+          "file_regex": [
+            "reports/pnl/report.yaml",
+            "type:\\s*BOOLEAN\\b"
+          ]
+        },
+        {
+          "file_regex": [
+            "reports/pnl/report.yaml",
+            "(?m)^version:\\s*[\\\"']?(1\\.[1-9]|[2-9]\\.)"
+          ]
+        }
+      ]
     }
   ]
 }

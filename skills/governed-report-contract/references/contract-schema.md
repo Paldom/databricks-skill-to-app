@@ -23,7 +23,7 @@ reports/<report-name>/
 ```
 
 Block key → file name: `key.sql`, or `key.obo.sql` when `identity: user`. The key is the
-filename without `.sql` / `.obo.sql`, matching AppKit's queryKey rule.
+filename without `.sql` / `.obo.sql`, matching AppKit's queryKey rule: letters, digits, `-` and `_`.
 
 ## Top level
 
@@ -33,7 +33,7 @@ filename without `.sql` / `.obo.sql`, matching AppKit's queryKey rule.
 | `name` | yes | kebab-case, matches the directory name. |
 | `title` | yes | human title, rendered as the report heading. |
 | `owner` | yes | who is accountable for the numbers. A report with no owner is not governed. |
-| `semantic_layer` | no | see below |
+| `semantic_layer` | yes | `allowed_catalogs` is required, `metric_views` is optional; see below |
 | `params` | no | see below |
 | `blocks` | yes | at least one |
 | `guardrails` | yes | see below |
@@ -64,7 +64,8 @@ params:
   - name: row_limit
     type: INT
     default: 50
-    max: 500            # optional; enforced by the runner and the validator's literal-cap rule
+    max: 500            # optional; the runner refuses a higher value, and for a LIMIT it must
+                        # stay at or below guardrails.max_rows
   - name: entity
     type: STRING
     default: ""
@@ -106,12 +107,17 @@ blocks:
 
 ```yaml
 guardrails:
-  max_rows: 5000              # every query needs a literal or param-capped LIMIT at or below this
-  require_total_order: true   # LIMIT without a sufficient ORDER BY fails validation
+  max_rows: 5000              # a LIMIT, literal or through a param's max, may not exceed this
+  require_total_order: true   # LIMIT with no ORDER BY beside it fails validation
   freshness:
     watermark_block: data_watermark   # block whose first column is the max source timestamp
-    max_lag: 26h                      # runner fails/flags the report beyond this
+    max_lag: 26h                      # number + h, d or m; the report is flagged stale beyond it
 ```
+
+The runner also sends `max_rows` as the API's `row_limit`, so a block without a `LIMIT` comes back
+capped and flagged `partial`. AppKit's query route has no such cap: give any block that can grow its
+own `LIMIT`. The validator sees that an `ORDER BY` is there, not that it is a total order: adding the
+tie-breaker columns is your job.
 
 Freshness is a property of the **data**, not of when the query ran. An execution timestamp says
 nothing about whether the source loaded today, which is why the watermark comes from a query.
@@ -124,8 +130,9 @@ genie:
   trust: generated            # the only legal value
 ```
 
-A Genie Agent's `example_question_sqls` *guide* SQL generation; they do not constrain it. Answers
-from the Genie path are therefore a different trust class from the contract's certified queries and
+A Genie Agent's `example_question_sqls` *guide* SQL generation; they do not constrain it. Genie marks
+an answer as verified when it ran a parameterized example word for word, but which answers qualify is
+decided per question, at run time. Answers from the Genie path are therefore a different trust class from the contract's certified queries and
 must be labelled as generated wherever they surface. Keeping the space id here lets consumers offer
 the natural-language path beside the certified blocks without pretending the two are equivalent.
 

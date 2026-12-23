@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -86,7 +87,12 @@ def verify_manifest(contract: Path) -> list[str]:
         actual = hashlib.sha256(f.read_bytes()).hexdigest()
         if actual != expected:
             problems.append(f"{rel}: sha256 {actual[:12]} != manifest {expected[:12]}")
-    on_disk = {str(p.relative_to(contract)) for p in contract.rglob("*") if p.is_file()}
+    # Dotfiles are the system's, not the contract's: Finder drops a .DS_Store in any folder it opens.
+    on_disk = {
+        str(p.relative_to(contract))
+        for p in contract.rglob("*")
+        if p.is_file() and not p.name.startswith(".")
+    }
     for rel in sorted(on_disk - set(recorded)):
         problems.append(f"{rel}: present in the copy but not in the manifest")
     return problems
@@ -186,7 +192,7 @@ if args[:2] == ["api", "post"] and path.endswith("/cancel"):
     sys.exit(0)
 if args[:2] == ["api", "post"]:
     body = json.loads(args[args.index("--json") + 1])
-    if "current_user" in body["statement"]:
+    if "session_user" in body["statement"]:
         print(json.dumps({"statement_id": "s0", "status": {"state": "SUCCEEDED"},
                           "manifest": {"schema": {"columns": [{"name": "principal", "type_name": "STRING"}]}},
                           "result": {"data_array": [["someone@example.com"]]}}))
@@ -213,7 +219,6 @@ sys.exit(1)
 
 def selftest() -> int:
     """Exercise polling, chunk pagination, caps and parameter rejection without a warehouse."""
-    import os
     import tempfile
 
     problems: list[str] = []
@@ -225,7 +230,7 @@ owner: o@example.com
 params:
   - name: start_date
     type: DATE
-    default: "2026-01-01"
+    default: 2026-01-01
   - name: row_limit
     type: INT
     default: 2
@@ -255,6 +260,8 @@ guardrails:
         (root / "skill" / "contract.manifest.json").write_text(
             json.dumps({"contract": "demo", "version": "1.0.0", "files": files}), encoding="utf-8"
         )
+
+        (contract / "queries" / ".DS_Store").write_bytes(b"\0")
 
         bindir = root / "bin"
         bindir.mkdir()
@@ -286,11 +293,15 @@ guardrails:
             problems.append(f"clean run failed: {rc.stderr.strip()}")
         else:
             env = json.loads(out.read_text(encoding="utf-8"))
+            if out.stat().st_mode & 0o077:
+                problems.append("the envelope is readable by other users")
             block = env["blocks"][0]
             if block.get("row_count") != 3:
                 problems.append(
                     f"chunk pagination lost rows: got {block.get('row_count')}, expected 3"
                 )
+            if env["params"].get("start_date") != "2026-01-01":
+                problems.append("an unquoted YAML date did not reach the envelope as text")
             if env.get("attested_principal") != "someone@example.com":
                 problems.append("principal was not attested")
             calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -384,6 +395,8 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True, help="where to write the result envelope")
     ap.add_argument("--timeout", type=int, default=300, help="per-block timeout in seconds")
     args = ap.parse_args()
+    # The envelope is governed data and usually lands in /tmp: readable by whoever ran it, only.
+    os.umask(0o077)
 
     try:
         import yaml
@@ -458,7 +471,7 @@ def main() -> int:
 
     # Attest, don't assume. A block declared `identity: user` only really runs as that user when
     # the profile's credential is that user — the filename convention binds inside AppKit, not here.
-    principal = execute(args.profile, args.warehouse, "SELECT current_user() AS principal", [], 60)
+    principal = execute(args.profile, args.warehouse, "SELECT session_user() AS principal", [], 60)
     rows = (principal.get("result") or {}).get("data_array") or []
     envelope["attested_principal"] = (
         rows[0][0] if (principal.get("status") or {}).get("state") == "SUCCEEDED" and rows else None
@@ -539,7 +552,8 @@ def main() -> int:
         }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(envelope, indent=2), encoding="utf-8")
+    # default=str: YAML reads an unquoted `default: 2026-01-01` as a date, which JSON cannot hold.
+    args.out.write_text(json.dumps(envelope, indent=2, default=str), encoding="utf-8")
     print(
         f"{'FAIL' if failed else 'OK'}: {len(envelope['blocks'])} block(s), {failed} failed -> {args.out}"
     )

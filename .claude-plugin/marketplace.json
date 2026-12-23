@@ -8,7 +8,7 @@
     {
       "name": "databricks-skill-to-app",
       "source": ".",
-      "description": "Agent Skills for promoting a Claude Code reporting skill into a Databricks App: one governed reporting core shared by both, Unity Catalog governance, and Databricks Apps deployment.",
+      "description": "Agent Skills that define a report's SQL once, run it as a coding-agent skill, then ship the same queries as a Databricks App: a validated contract, an HTML report and a CI check against drift.",
       "category": "development"
     }
   ]

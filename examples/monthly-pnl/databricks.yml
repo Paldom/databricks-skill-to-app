@@ -18,9 +18,16 @@ resources:
   jobs:
     build_semantic_layer:
       name: monthly-pnl-semantic-layer
-      description: Creates demo.pnl_demo.pnl_fact and the demo.pnl_demo.pnl_metrics metric view.
+      description: Creates the demo.pnl_demo schema, the pnl_fact table and the pnl_metrics metric view.
       tasks:
+        - task_key: schema
+          sql_task:
+            warehouse_id: ${var.warehouse_id}
+            file:
+              path: ./setup/00_schema.sql
         - task_key: pnl_fact
+          depends_on:
+            - task_key: schema
           sql_task:
             warehouse_id: ${var.warehouse_id}
             file:

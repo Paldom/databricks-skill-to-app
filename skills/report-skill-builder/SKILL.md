@@ -54,6 +54,9 @@ summaries, report failures. The numbers come from the contract.
    It materializes `contract/`, writes `contract.manifest.json` (SHA-256 per file), copies the
    runner, renderer and design system, renders `SKILL.md`, and writes a starter `evals/evals.json`.
 
+   After a contract change, run the same command with `--force`. It keeps `evals/evals.json` and a
+   description you rewrote, and replaces everything else.
+
 3. **Check what was generated.** The description is derived from the report title — read it and make
    it sound like something a user would actually type. Confirm it is a single line, 150–400 chars,
    and does not collide with a sibling report skill's triggers.
@@ -69,8 +72,8 @@ summaries, report failures. The numbers come from the contract.
    ```
 
    Open the HTML. Charts need the network (ECharts from a pinned CDN); everything else
-   renders without it and each chart slot says so when it cannot draw. If it reads like a document
-   rather than a dashboard, that is a copy problem — see
+   renders without it, and a chart that cannot draw shows its rows as a table. If it reads like a
+   document rather than a dashboard, that is a copy problem — see
    [references/design-system.md](references/design-system.md), not a CSS problem.
 
 5. **Tune the evals, don't invent them.** The generated cases are shaped from the report title;
@@ -88,7 +91,7 @@ summaries, report failures. The numbers come from the contract.
 ├── contract/                   # materialized report.yaml + queries/ + metric-views/
 ├── contract.manifest.json      # contract version + SHA-256 per file
 ├── scripts/run_report.py       # contract -> result envelope (binds params, attests principal)
-├── scripts/render_report.py    # envelope -> an HTML report (shadcn cards + Recharts)
+├── scripts/render_report.py    # envelope -> an HTML report (shadcn cards + ECharts)
 ├── assets/report.css           # shadcn design tokens
 ├── assets/report-template.html # page skeleton (pinned CDN tags for the chart runtime)
 ├── assets/report-charts.js     # ECharts options — the same objects AppKit takes
@@ -96,9 +99,10 @@ summaries, report failures. The numbers come from the contract.
 ```
 
 The runner exits non-zero if any block failed; the renderer exits non-zero if the page contains a
-failed block. All three scripts take `--selftest`: the runner replays a fake CLI to check the
-endpoint, polling, chunk pagination, parameter rejection and drift; the renderer checks escaping,
-numeric fidelity and failure states; the generator checks materialization, hashing and overlap.
+failed block. Both write files only you can read, because the output is the governed data. All
+three scripts take `--selftest`: the runner replays a fake CLI to check the endpoint, polling, chunk
+pagination, parameter rejection and drift; the renderer checks escaping, numeric fidelity and
+failure states; the generator checks materialization, hashing and overlap.
 
 ## The result envelope
 
@@ -124,9 +128,14 @@ the contract's row cap — it renders with a flagged line, never silently.
 
 - **Never edit the generated `contract/`.** The runner re-hashes it and refuses to run on a drifted
   copy. Change the canonical contract, then re-generate.
-- **Charts need the network; the numbers do not.** The chart runtime is CDN-pinned, so a plot can
-  fail to draw while every figure, table and state still renders. That is why each chart slot ships
-  a visible fallback instead of a blank box. If a report must plot offline, inline the runtime.
+- **Charts need the network; the numbers do not.** The chart runtime is pinned to a version and a
+  hash on a CDN, so a plot can fail to draw while every figure, table and state still renders. That
+  is why each chart slot ships its rows as a table instead of a blank box. If a report must plot
+  offline, inline the runtime.
+- **Moving the ECharts version means a new `integrity` hash**, and the build has to stay `common` or
+  larger: `simple` has no SVG renderer, tooltip or legend, and drops all three without an error.
+- **A `$` in a summary.** `--summary "k=Revenue hit $65M"` reaches the page as `5M`: the shell
+  expands `$6` first. Single-quote the whole argument.
 - **`animation: false` is not cosmetic.** An animated series is mid-flight when a screenshot,
   print or PDF is taken, so the plot comes out blank or half-drawn.
 - **A generated skill must not import from this one.** It gets copied and installed alone; anything

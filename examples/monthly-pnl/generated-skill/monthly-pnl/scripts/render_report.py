@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Render a result envelope into an HTML report — shadcn tokens, Recharts charts.
+"""Render a result envelope into an HTML report — shadcn tokens, ECharts charts.
 
 Every value that reaches the page is escaped: a report inlines database content and model-written
 prose, so the page is a trust boundary. Chart data is embedded as JSON inside a <script> tag,
 which is a second injection surface with its own escaping rule.
 
-Charts are drawn by Recharts from a CDN. Figures, tables, states and provenance are in the file
-and render without it; only the plots need the network. The chart component code is deliberately
-the shape AppKit uses, so it ports by deleting the CDN tags.
+Charts are drawn by Apache ECharts from a CDN, pinned and integrity-checked. Only the plots need
+the network: figures, tables, states and provenance are in the file, and a chart that cannot draw
+shows its rows as a table. The chart options are plain objects, so an AppKit app can draw them with
+the ECharts it already ships.
 
 Usage:
     python3 render_report.py --envelope report.json --out report.html \
@@ -22,12 +23,17 @@ import argparse
 import html
 import json
 import math
+import os
 import re
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+# The Statement Execution API reports TINYINT, SMALLINT and BIGINT as BYTE, SHORT and LONG.
 NUMERIC_TYPES = {
+    "BYTE",
+    "SHORT",
     "INT",
     "BIGINT",
     "SMALLINT",
@@ -39,6 +45,13 @@ NUMERIC_TYPES = {
     "LONG",
 }
 AREA_MIN_ROWS = 7  # more points than this reads as a series, fewer as categories
+
+
+def asset(name: str) -> str:
+    """Read a bundled file: beside this script in the builder, in ../assets in a generated skill."""
+    here = Path(__file__).resolve().parent
+    folder = here if (here / name).is_file() else here.parent / "assets"
+    return (folder / name).read_text(encoding="utf-8")
 
 
 def esc(value: object) -> str:
@@ -75,23 +88,20 @@ def fmt(value: object, numeric: bool) -> str:
     if not numeric:
         return esc(value)
     try:
-        # DECIMAL and large BIGINT arrive as strings. Group the integer digits and keep the
-        # fraction EXACTLY as returned — rounding is the query's job.
-        text = str(value)
-        neg = text.startswith("-")
-        whole, dot, frac = text.lstrip("-").partition(".")
-        if not whole.isdigit():
-            return esc(value)
-        return esc(("-" if neg else "") + f"{int(whole):,}" + (f".{frac}" if dot else ""))
-    except (ValueError, TypeError):
+        # Every number arrives as a string. Decimal groups the integer digits, keeps the fraction
+        # EXACTLY as returned (rounding is the query's job) and writes out a DOUBLE's 1.6E9.
+        return esc(f"{Decimal(str(value)):,f}")
+    except InvalidOperation:
         return esc(value)
 
 
 def to_number(value: object):
+    """A finite float, or None. NaN and Infinity are legal DOUBLEs but not legal JSON."""
     try:
-        return float(str(value))
+        number = float(str(value))
     except (TypeError, ValueError):
         return None
+    return number if math.isfinite(number) else None
 
 
 # --------------------------------------------------------------------------- freshness
@@ -136,21 +146,23 @@ def timeframe_html(params: dict, freshness: dict) -> str:
             f"{esc(month_label(watermark))}</p></div>"
         )
 
-    covered = 1.0
-    if watermark:
-        covered = max(
-            0.0, min(1.0, (watermark - start).total_seconds() / (end - start).total_seconds())
-        )
-    months = max(1, min(24, round((end - start).days / 30.44) + 1))
-    filled = max(1, round(covered * months)) if watermark else 0
+    def nth_month(ts: datetime) -> int:
+        """1 for the month the period starts in, 2 for the next one."""
+        return (ts.year - start.year) * 12 + ts.month - start.month + 1
+
+    months = nth_month(end)
+    filled = max(0, min(months, nth_month(watermark))) if watermark else 0
+    # One segment per month, up to the 24 that fit.
+    shown = min(months, 24)
+    lit = math.ceil(filled * shown / months)
     segs = "".join(
-        f'<span class="tf-seg {"now" if i == filled - 1 else "on" if i < filled else ""}"></span>'
-        for i in range(months)
+        f'<span class="tf-seg {"now" if i == lit - 1 else "on" if i < lit else ""}"></span>'
+        for i in range(shown)
     )
     note = (
         (
             f"complete through {esc(month_label(watermark))}"
-            if covered >= 0.999
+            if watermark >= end
             else f"data ends {esc(month_label(watermark))}"
         )
         if watermark
@@ -195,6 +207,17 @@ def partial_alert(block: dict) -> str:
     return ""
 
 
+def first_row_alert(block: dict) -> str:
+    """KPI and narrative blocks show one row; say so when the query returned more."""
+    n = len(block.get("rows") or [])
+    if n < 2:
+        return ""
+    return (
+        f'<p class="alert"><span class="flag">First row only</span>'
+        f"{esc(block.get('title'))} returned {n} rows.</p>"
+    )
+
+
 def state_card(block: dict) -> str:
     """A failed block stays on the page. Silence reads as zero, the costliest bug a report has."""
     head = f'<p class="card-title">{esc(block.get("title"))}</p>'
@@ -226,7 +249,7 @@ def kpi_cards(block: dict) -> str:
     return "".join(out)
 
 
-def table_card(block: dict) -> str:
+def table_html(block: dict) -> str:
     cols, rows = block.get("columns") or [], block.get("rows") or []
     numeric = [is_numeric(c) for c in cols]
     head = "".join(f"<th>{esc(label(c.get('name')))}</th>" for c in cols)
@@ -238,15 +261,21 @@ def table_card(block: dict) -> str:
             cls = ' class="neg"' if n is not None and n < 0 else ""
             cells.append(f"<td{cls}>{fmt(value, num)}</td>")
         body += "<tr>" + "".join(cells) + "</tr>"
+    return (
+        f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead>'
+        f"<tbody>{body}</tbody></table></div>"
+    )
+
+
+def table_card(block: dict) -> str:
     return card(
         f'<p class="card-title">{esc(block.get("title"))}</p>{partial_alert(block)}'
-        f'<div class="table-wrap"><table><thead><tr>{head}</tr></thead>'
-        f"<tbody>{body}</tbody></table></div>{summary_html(block)}"
+        f"{table_html(block)}{summary_html(block)}"
     )
 
 
 def chart_card(block: dict, specs: dict) -> str:
-    """Register a Recharts spec and leave a mount point with an honest fallback."""
+    """Register a chart spec and leave a mount point with an honest fallback."""
     cols, rows = block.get("columns") or [], block.get("rows") or []
     if len(cols) < 2 or not rows:
         return table_card(block)
@@ -278,17 +307,18 @@ def chart_card(block: dict, specs: dict) -> str:
     pad = max((hi - lo) * 0.15, abs(hi) * 0.02, 0.5)
     # Round the bounds to a nice step, or the axis prints ticks like 47.634.
     step = 10 ** math.floor(math.log10(max(hi - lo, abs(hi), 1e-9)))
-    zero_based = 0 <= lo <= (hi - lo)
-    domain = (
-        [0, math.ceil((hi + pad) / step) * step]
-        if zero_based
-        else [math.floor((lo - pad) / step) * step, math.ceil((hi + pad) / step) * step]
-    )
+    kind = "area" if len(rows) >= AREA_MIN_ROWS else "bar"
+    # A bar's length is its value, so a bar axis always includes zero.
+    zero_based = kind == "bar" or 0 <= lo <= (hi - lo)
+    domain = [
+        0 if zero_based and lo >= 0 else math.floor((lo - pad) / step) * step,
+        0 if zero_based and hi < 0 else math.ceil((hi + pad) / step) * step,
+    ]
     domain = [round(d, 6) for d in domain]
 
     chart_id = "chart-" + re.sub(r"[^a-z0-9_-]", "", str(block.get("key")).lower())
     specs[chart_id] = {
-        "type": "area" if len(rows) >= AREA_MIN_ROWS else "bar",
+        "type": kind,
         "xKey": x_key,
         "series": series,
         "data": data,
@@ -302,8 +332,8 @@ def chart_card(block: dict, specs: dict) -> str:
     return card(
         f'<p class="card-title">{esc(block.get("title"))}</p>{partial_alert(block)}'
         f'<div class="chart-box"><div id="{chart_id}" style="height:100%">'
-        f'<p class="chart-fallback">Chart runtime unavailable — this file needs a network '
-        f"connection to draw plots. The figures are in the table blocks.</p></div></div>"
+        f'<p class="chart-fallback">The plot needs a network connection. These are its rows.</p>'
+        f"{table_html(block)}</div></div>"
         f"{axis_note}{summary_html(block)}"
     )
 
@@ -312,8 +342,8 @@ def narrative_card(block: dict) -> str:
     rows = block.get("rows") or []
     text = rows[0][0] if rows and rows[0] else ""
     return card(
-        f'<p class="card-title">{esc(block.get("title"))}</p>'
-        f"<p>{esc(text)}</p>{summary_html(block)}"
+        f'<p class="card-title">{esc(block.get("title"))}</p>{partial_alert(block)}'
+        f"<p>{esc(text)}</p>{first_row_alert(block)}{summary_html(block)}"
     )
 
 
@@ -326,7 +356,7 @@ def render(envelope: dict, style: str, template: str, bootstrap: str) -> tuple[s
     watermark_key = freshness.get("source_block")
 
     specs: dict = {}
-    stats, panels, failed = [], [], 0
+    stats, stat_notes, panels, failed = [], [], [], 0
 
     for block in envelope.get("blocks") or []:
         status = block.get("status")
@@ -350,6 +380,7 @@ def render(envelope: dict, style: str, template: str, bootstrap: str) -> tuple[s
         kind = block.get("kind") or "table"
         if kind == "kpi":
             stats.append(kpi_cards(block))
+            stat_notes.append(partial_alert(block) + first_row_alert(block) + summary_html(block))
         elif kind == "chart":
             panels.append(chart_card(block, specs))
         elif kind == "narrative":
@@ -359,7 +390,7 @@ def render(envelope: dict, style: str, template: str, bootstrap: str) -> tuple[s
 
     body = ""
     if stats:
-        body += f'<div class="grid-stats">{"".join(stats)}</div>'
+        body += f'<div class="grid-stats">{"".join(stats)}</div>{"".join(stat_notes)}'
     if panels:
         body += f'<div class="grid-main">{"".join(panels)}</div>'
 
@@ -368,11 +399,15 @@ def render(envelope: dict, style: str, template: str, bootstrap: str) -> tuple[s
         contract.get("owner") or ""
     )
     meta = timeframe_html(params, freshness)
-    if freshness_state(freshness) == "stale":
+    state = freshness_state(freshness)
+    if state == "stale":
         meta += (
             f'<p class="alert">Data is older than the contract\'s limit of '
             f"{esc(freshness.get('max_lag'))}.</p>"
         )
+    elif not state and freshness.get("max_lag"):
+        # The contract asks for a freshness check. Not being able to make it is a finding too.
+        meta += '<p class="alert">Data freshness could not be checked: no readable watermark.</p>'
 
     audit = {
         "contract": f"{contract.get('name')} v{contract.get('version')}",
@@ -386,19 +421,22 @@ def render(envelope: dict, style: str, template: str, bootstrap: str) -> tuple[s
             for b in envelope.get("blocks") or []
         },
     }
-    trail = "<!-- provenance " + json.dumps(audit).replace("--", "- -") + " -->"
+    # A comment ends at the first `-->`, so `>` must not appear in it. The escaping that keeps the
+    # script block closed does the same job here.
+    trail = f"<!-- provenance {json_for_script(audit)} -->"
 
-    page = (
-        template.replace("{{STYLE}}", style)
-        .replace("{{TITLE}}", esc(contract.get("title") or "Report"))
-        .replace("{{SUBTITLE}}", subtitle)
-        .replace("{{META}}", meta)
-        .replace("{{BLOCKS}}", body)
-        .replace("{{CHART_DATA}}", json_for_script(specs))
-        .replace("{{BOOTSTRAP}}", bootstrap)
-        .replace("{{PROVENANCE}}", trail)
-    )
-    return page, failed
+    slots = {
+        "STYLE": style,
+        "TITLE": esc(contract.get("title") or "Report"),
+        "SUBTITLE": subtitle,
+        "META": meta,
+        "BLOCKS": body,
+        "CHART_DATA": json_for_script(specs),
+        "BOOTSTRAP": bootstrap,
+        "PROVENANCE": trail,
+    }
+    # One pass, so a value that happens to contain {{BLOCKS}} is printed and not expanded.
+    return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: slots[m[1]], template), failed
 
 
 # --------------------------------------------------------------------------- self-test
@@ -469,13 +507,10 @@ def selftest() -> int:
             },
         ],
     }
-    here = Path(__file__).resolve().parent
-    page, failed = render(
-        envelope,
-        (here / "report.css").read_text(encoding="utf-8"),
-        (here / "report-template.html").read_text(encoding="utf-8"),
-        (here / "report-charts.js").read_text(encoding="utf-8"),
-    )
+    files = [asset(f) for f in ("report.css", "report-template.html", "report-charts.js")]
+    page, failed = render(envelope, *files)
+    # The stylesheet and the script name every class, so look for them in the markup alone.
+    markup = page.split("<body>")[1].split('<script id="chart-data"')[0]
 
     problems = []
     if "<img" in page:
@@ -503,18 +538,68 @@ def selftest() -> int:
         problems.append("a BIGINT above 2^53 lost precision")
     if failed != 2:
         problems.append(f"expected 2 failed blocks, counted {failed}")
-    if "insight-mark" not in page:
+    if markup.count("insight-mark") != 1:
         problems.append("model-written prose lost its attribution mark")
-    if "<!-- provenance" not in page or '"executed_as"' not in page:
-        problems.append("the provenance trail is missing from the artifact")
-    if "chart-fallback" not in page:
-        problems.append("chart slot has no offline fallback message")
+    trail = page.partition("<!-- provenance ")[2].partition("-->")[0]
+    try:
+        if json.loads(trail)["watermark"] != envelope["freshness"]["watermark"]:
+            problems.append("the provenance trail changed the watermark")
+    except (ValueError, KeyError) as exc:
+        problems.append(f"the provenance trail is missing or cut short: {exc!r}")
+    slot = markup.partition('class="chart-fallback"')[2].partition('class="note"')[0]
+    if "<td>46.5</td>" not in slot:
+        problems.append("a chart that cannot draw does not show its rows")
     if "animation: false" not in page and "animation:false" not in page:
         problems.append(
             "chart runtime missing or animating — a static capture would show empty plots"
         )
-    if "stale" not in page:
+    if "older than the contract" not in markup:
         problems.append("a watermark beyond max_lag was not reported as stale")
+
+    def show(kind: str, cols: list, rows: list, freshness: dict | None = None, **extra) -> str:
+        columns = [{"name": n, "type": t} for n, t in cols]
+        block = {"key": "b", "kind": kind, "title": "B", "status": "ok", **extra}
+        doc = {"contract": {}, "blocks": [{**block, "columns": columns, "rows": rows}]}
+        return render({**doc, "freshness": freshness or {}}, *files)[0].split("<body>")[1]
+
+    def domain(kind_rows: list) -> list:
+        out = show("chart", [("k", "STRING"), ("v", "DOUBLE")], kind_rows)
+        return next(iter(json.loads(out.split('application/json">')[1].split("</")[0]).values()))[
+            "domain"
+        ]
+
+    # `--->` holds a `-->` whichever way the dashes are split, so it once closed the comment.
+    if "<img" in show("table", [("a", "STRING")], [["x"]], {"watermark": f"---{payload[8:]}"}):
+        problems.append("a hostile value broke out of the provenance comment")
+    if "{{BOOTSTRAP}}" not in show("table", [("a", "STRING")], [["{{BOOTSTRAP}}"]]):
+        problems.append("a value that looks like a template slot was expanded")
+    for sql_type, value, want in (
+        ("DOUBLE", "1.604847408E9", "1,604,847,408"),
+        ("SHORT", "12345", "12,345"),
+        ("DECIMAL", "-0.50", "-0.50"),
+        ("DOUBLE", "NaN", "NaN"),
+    ):
+        if f'"stat">{want}<' not in show("kpi", [("v", sql_type)], [[value]]):
+            problems.append(f"{sql_type} {value} did not render as {want}")
+    noted = show("kpi", [("v", "INT")], [["1"], ["2"]], status="partial", summary={"text": "Up."})
+    for want in ("Partial", "First row only", "Up."):
+        if want not in noted:
+            problems.append(f"a KPI block lost its note: {want!r}")
+    if "could not be checked" not in show("table", [("a", "INT")], [["1"]], {"max_lag": "26h"}):
+        problems.append("a missing watermark was not reported")
+    for start, end, watermark, want in (
+        ("2026-01-01", "2026-01-31", "2026-01-31", "covers 1 of 1 months"),
+        ("2026-01-01", "2026-12-01", "2026-06-01", "covers 6 of 12 months"),
+        ("2026-01-01", "2026-03-31", "2025-12-15", "covers 0 of 3 months"),
+        ("2023-01-01", "2026-12-31", "2024-12-31", "covers 24 of 48 months"),
+    ):
+        spine = timeframe_html({"start_date": start, "end_date": end}, {"watermark": watermark})
+        if want not in spine:
+            problems.append(f"{start}..{end} with data to {watermark}: the spine is not {want!r}")
+    if domain([["a", "3478224"], ["b", "2711947"]])[0] != 0:
+        problems.append("a bar chart does not start at zero")
+    if domain([[str(i), "NaN" if i == 3 else str(40 + i)] for i in range(9)])[0] <= 0:
+        problems.append("a NaN in a series broke the chart data")
 
     if problems:
         for p in problems:
@@ -552,11 +637,16 @@ def main() -> int:
         return selftest()
     if not args.envelope or not args.out:
         ap.error("--envelope and --out are required (or pass --selftest)")
+    os.umask(0o077)  # the page holds the same governed rows as the envelope
     if not args.envelope.is_file():
         print(f"ERROR: {args.envelope} not found", file=sys.stderr)
         return 2
 
-    envelope = json.loads(args.envelope.read_text(encoding="utf-8"))
+    try:
+        envelope = json.loads(args.envelope.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        print(f"ERROR: {args.envelope} is not valid JSON: {exc}", file=sys.stderr)
+        return 2
     for item in args.summary:
         if "=" not in item:
             print(f"ERROR: --summary expects BLOCK=TEXT, got {item!r}", file=sys.stderr)
@@ -570,20 +660,13 @@ def main() -> int:
             print(f"ERROR: no block named {key!r} in the envelope", file=sys.stderr)
             return 2
 
-    here = Path(__file__).resolve().parent
-    assets = here if (here / "report.css").is_file() else here.parent / "assets"
-    style = (assets / "report.css").read_text(encoding="utf-8")
+    style = asset("report.css")
     if args.extra_css:
         if not args.extra_css.is_file():
             print(f"ERROR: {args.extra_css} not found", file=sys.stderr)
             return 2
         style += "\n\n/* --- extra-css --- */\n" + args.extra_css.read_text(encoding="utf-8")
-    page, failed = render(
-        envelope,
-        style,
-        (assets / "report-template.html").read_text(encoding="utf-8"),
-        (assets / "report-charts.js").read_text(encoding="utf-8"),
-    )
+    page, failed = render(envelope, style, asset("report-template.html"), asset("report-charts.js"))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(page, encoding="utf-8")
     print(f"{'FAIL' if failed else 'OK'}: rendered {args.out} ({failed} failed block(s))")

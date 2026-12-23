@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Databricks Skill To App! This repo distributes Agent Skills, so the
+Thanks for helping improve Databricks Skill to App! This repo distributes Agent Skills, so the
 bar is: every skill must trigger reliably, do one thing well, and pass the validator.
 
 ## Proposing a skill

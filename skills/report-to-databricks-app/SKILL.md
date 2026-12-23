@@ -52,6 +52,11 @@ skills that already do them well, and this skill loads them rather than reimplem
      --set analytics.sql-warehouse.id=<WAREHOUSE_ID> --run none --profile <PROFILE>
    ```
 
+   If any contract block is `identity: user`, add `--set analytics.sql-warehouse.authMode=both`
+   (`obo` when every block is; CLI 1.20.0 or newer). The default is the service principal only, and
+   then every `.obo.sql` query fails for want of a user token. In an existing app, put `sql` under
+   `user_api_scopes` in `databricks.yml` instead.
+
 4. **Materialize the contract. This is the skill's actual job.**
 
    ```bash
@@ -59,11 +64,17 @@ skills that already do them well, and this skill loads them rather than reimplem
      --contract reports/<name> --app apps/<app>
    ```
 
+   On an app that was never materialized, it stops and lists the SQL already there. After a fresh
+   scaffold those are the template's samples: rerun with `--prune`. In an app someone has worked on,
+   show the user the list and get a yes first, because `--prune` deletes those files.
+
    Queries are copied byte-for-byte into `config/queries/` with the `.obo.sql` suffix intact,
    `metric-views/definitions.json` is bound, and `config/report.manifest.json` records the contract
    version and a SHA-256 per file. Queries dropped from the contract are removed from the app.
 
-5. **Generate types from the warehouse**, then commit them:
+5. **Generate types from the warehouse**, in the app folder so `npx` runs the AppKit version the app
+   pins. Commit them, along with the `metadata.generated.json` files the same run writes under
+   `config/`:
 
    ```bash
    export DATABRICKS_WAREHOUSE_ID=<id>
@@ -74,13 +85,16 @@ skills that already do them well, and this skill loads them rather than reimplem
    the contract or a `useMetricView` key. Do not add a query in the app: a `SELECT` that exists only
    in `App.tsx` is exactly the drift this whole design prevents.
 
-7. **Gate drift in CI:**
+7. **Gate drift in CI.** The runner has no skill folder, so commit a copy of the script and run
+   that; it needs `pip install pyyaml`:
 
    ```bash
-   python3 scripts/materialize_app.py --contract reports/<name> --app apps/<app> --check
+   mkdir -p ci && cp "${CLAUDE_SKILL_DIR}/scripts/materialize_app.py" ci/
+   python3 ci/materialize_app.py --contract reports/<name> --app apps/<app> --check
    ```
 
-8. **Validate, deploy, verify** — mechanics per `databricks-apps`:
+8. **Validate, deploy, verify** — mechanics per `databricks-apps`. Deploying is visible to other
+   people: ask before you do it.
 
    ```bash
    databricks apps validate --profile <PROFILE>
@@ -97,7 +111,7 @@ skills that already do them well, and this skill loads them rather than reimplem
 - `apps/<app>/config/queries/*.sql` — byte-identical to the contract, suffixes preserved
 - `apps/<app>/config/metric-views/definitions.json` — bound semantic layer
 - `apps/<app>/config/report.manifest.json` — contract version + per-file SHA-256
-- `shared/appkit-types/*.d.ts` — generated **and committed**
+- `shared/appkit-types/*.d.ts` and `config/**/metadata.generated.json` — generated **and committed**
 - A drift check wired into CI, exiting non-zero
 - A stated parity result: same contract version, same numbers, or a named reason why not
 
@@ -114,17 +128,20 @@ skills that already do them well, and this skill loads them rather than reimplem
   against the contract, not just what the manifest lists, and re-materializing deletes the extra.
 - **`x.sql` and `x.obo.sql` are the same query key.** Shipping both makes one block claim two
   execution identities; the materializer refuses rather than letting AppKit pick.
-- **`useMetricView` needs `definitions.json` to exist.** Without it every metric key returns `404`,
-  which looks like a routing bug and is a config one.
+- **`useMetricView` needs a valid `definitions.json`.** Without the file every metric key returns
+  `404`, with a malformed one `503`. Both look like a routing bug and are a config one.
 - **Order metric measures by their SELECT alias**, not `MEASURE(...)`, and always pair `limit` with
   `orderBy` — otherwise the card shows a different row set run to run.
 - **`LIMIT` bound with `sql.number()` breaks past 2^31** by widening to `BIGINT`. Use `sql.int()`.
-- **`DECIMAL` and big `BIGINT` arrive as strings** despite the generated types. Coerce before
-  formatting, or the app quietly renders `NaN` where the report shows a number.
+- **Numbers differ by route.** Since AppKit 0.94.1 `useAnalyticsQuery` returns JS numbers, so a
+  `DECIMAL` past about 15 digits is rounded before you see it; `CAST` it to `STRING` in the contract
+  if every digit counts. `useMetricView` still returns strings and `null`: convert before you format
+  or sum, or `"1" + "2"` is `"12"`.
 - **Committed types are a CI fallback, not a substitute.** A missing `metric-views.d.ts` turns a
   cold warehouse into a failed build.
-- **Different numbers with an in-sync manifest** means execution identity or freshness — check the
-  attested principal and the watermark before suspecting the SQL.
+- **Different numbers with an in-sync manifest** means execution identity, freshness or the cache —
+  AppKit serves a result for an hour by default (`analytics({ cache: { ttl } })`, in seconds). Check
+  the attested principal and the watermark before suspecting the SQL.
 
 ## References
 

@@ -9,7 +9,7 @@ constructs that break that promise.
 [Sample values for type generation](#sample-values-for-type-generation) ·
 [Type generation needs a warehouse](#type-generation-needs-a-warehouse) ·
 [Metric views](#metric-views) · [Determinism](#determinism-limit-without-order-by-is-a-sample) ·
-[Values arrive as strings](#values-arrive-as-strings) · [What does not port](#what-does-not-port) ·
+[Numbers on the wire](#numbers-on-the-wire) · [What does not port](#what-does-not-port) ·
 [Conformance checklist](#conformance-checklist) · [Sources](#sources)
 
 ## The two paths
@@ -23,10 +23,11 @@ constructs that break that promise.
 
 > **Endpoint, verified against a live workspace:** the execute path is
 > `POST /api/2.0/sql/statements/`. `POST /api/2.0/sql/statements/execute` returns
-> `No API found for 'POST /sql/statements/execute'` — the form used in the `databricks-metric-views`
-> skill's CLI example. Statement status is `GET /api/2.0/sql/statements/<id>`, further result pages
-> follow `result.next_chunk_internal_link`, and cancel is
-> `POST /api/2.0/sql/statements/<id>/cancel`.
+> `No API found for 'POST /sql/statements/execute'`. Statement status is
+> `GET /api/2.0/sql/statements/<id>`, further result pages follow
+> `result.next_chunk_internal_link`, and cancel is `POST /api/2.0/sql/statements/<id>/cancel`.
+> `wait_timeout` takes `0s` or 5 to 50 seconds. `INLINE` results stop at 25 MiB: beyond that the
+> statement is aborted, not truncated. `row_limit` does truncate, and sets `truncated` to say so.
 
 Both paths send **named markers plus a typed, string-encoded value**. Neither interpolates the
 value into the SQL text. That is the whole basis of the shared core: the file is identical, only
@@ -51,6 +52,10 @@ ORDER BY amount DESC, entity
 LIMIT :row_limit
 ```
 
+Text after the type is AppKit's: `= value` is a sample for type generation (below), anything else
+describes the parameter to an agent or MCP tool built from the query. A `-- @description` line does
+the same for the query. Neither changes what runs.
+
 ## Supported `-- @param` types
 
 Case-insensitive: `STRING`, `BOOLEAN`, `DATE`, `TIMESTAMP`, `BINARY`, `INT`, `BIGINT`, `TINYINT`,
@@ -59,13 +64,13 @@ Case-insensitive: `STRING`, `BOOLEAN`, `DATE`, `TIMESTAMP`, `BINARY`, `INT`, `BI
 Binding helpers that exist today: `sql.string`, `sql.boolean`, `sql.date`, `sql.timestamp`,
 `sql.binary`, `sql.number`, `sql.int`, `sql.bigint`, `sql.float`, `sql.double`, `sql.numeric`.
 
-> The `databricks-apps` skill's `references/appkit/sql-queries.md` lists `sql.int()` and
-> `sql.float()` as **not existing**. That list is stale — both are documented in the shipped
-> AppKit docs. Confirm the current surface with
-> `npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md` rather than trusting either
-> document from memory.
+AppKit ships almost daily. Confirm the current surface with
+`npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md` instead of from memory.
 
-Pass `DECIMAL`/`NUMERIC` values as **strings** (`sql.numeric("1234.56")`) so precision survives.
+Pass `DECIMAL`/`NUMERIC` values as **strings** (`sql.numeric("1234.56")`) so precision survives, and
+annotate precision and scale: `-- @param threshold DECIMAL(18,2)`. The Statement Execution API casts
+the value to the declared type, and a bare `DECIMAL` is `DECIMAL(10,0)` in Databricks SQL, so
+the cents are rounded away before the comparison.
 
 ## LIMIT is INT
 
@@ -121,17 +126,20 @@ relation is both portable and auditable.
 
 `npx @databricks/appkit generate-types` requires `DATABRICKS_WAREHOUSE_ID` and connects to the
 warehouse to infer result columns. It is **not** an offline SQL parser, which is why metric-view
-SQL (`MEASURE(...)`, DBR 17.2+) types correctly — the warehouse compiles it.
+SQL (`MEASURE(...)`) types correctly — the warehouse compiles it.
 
 Failure handling, which matters for CI:
 
 - **Deterministic failures always crash the build** — SQL syntax errors, HTTP 404 (bad warehouse
   id), HTTP 400. Committed types must not hide a broken query.
 - **Environmental failures fall back** to committed `shared/appkit-types/*.d.ts` with a loud stderr
-  warning and exit 0 — auth failures, network, cold/deleted warehouse, `--wait` timeout.
+  warning and exit 0 — auth failures, network, cold/deleted warehouse, the `--wait` limit (300
+  seconds, `--wait-timeout` changes it), and a query the build identity may not read. That last one
+  is normal for `.obo.sql`: the build runs as the service principal, the query runs as the viewer.
 - The generator never overwrites committed types with degraded `unknown` types.
 - Commit the generated type files. For a metric-view app, `metric-views.d.ts` must already exist or
-  the environmental fallback cannot satisfy the gate.
+  the environmental fallback cannot satisfy the gate. Commit the `metadata.generated.json` files the
+  same run writes under `config/` too: the metric route reads its display names and formats there.
 
 Use `--wait` in CI and production builds.
 
@@ -156,7 +164,9 @@ The route `POST /api/analytics/metric/:key` takes a structured request
 binding filter values as parameters (`:f_0`, `:f_1`, …). Limits: ≥1 and ≤50 measures, ≤20
 dimensions, `limit` ≤ 100000, filter nesting ≤ 8, ≤ 100 children per group, ≤ 1000 values per
 predicate. Measures and dimensions must be unique across both lists. The route is dormant — every
-key returns `404` — until `definitions.json` exists.
+key returns `404` — until `definitions.json` exists. A malformed file is worse: every key returns
+`503`. Metric keys are letters, digits and underscores (`monthly_pnl`, not `monthly-pnl`), and an
+entry may hold only `source` and `executor`.
 
 **Order measures by their SELECT alias.** `ORDER BY MEASURE(\`revenue\`)` is rejected with
 `METRIC_VIEW_INVALID_MEASURE_FUNCTION_INPUT`; the generated SQL aliases each measure, so order by
@@ -173,13 +183,20 @@ to run with nothing erroring. A governed report must order by enough columns to 
 **total order**: order by the measure you mean, then append the remaining dimensions as
 tie-breakers. (The metric route does this for you; hand-written SQL does not.)
 
-## Values arrive as strings
+## Numbers on the wire
 
-Both paths move values as typed strings, and result payloads are no different: `DECIMAL` and large
-`BIGINT` come back as JSON strings even when generated TypeScript types say `number`. Coerce
-explicitly at the edge — `Number(row.amount)` in the app, `decimal.Decimal(...)` in a Python
-runner. Never do arithmetic on the raw value, and never round-trip money through a JS `number`
-above 2^53.
+| Path | A `DECIMAL` or `BIGINT` cell arrives as |
+| --- | --- |
+| Statement Execution API, `JSON_ARRAY` | a string, `DOUBLE` in scientific notation (`"1.6E9"`) |
+| AppKit `/query` route, 0.94.1 and later | a JS number, matching the generated type |
+| AppKit `/query` route, before 0.94.1 | a string, although the generated type says `number` |
+| AppKit `/metric` route | a string or `null`, and typed that way |
+
+`Number(row.amount)` is safe on every AppKit row above once `null` is handled (`Number(null)` is
+`0`, and a missing figure must not read as zero). What it cannot do is bring back digits: a JS
+number holds about 15 significant digits and integers up to 2^53, so a wider column is already
+rounded when the component sees it. `CAST` such a column to `STRING` in the contract's SQL, and both
+paths show the same digits. In a Python runner use `decimal.Decimal(...)`, never `float`.
 
 ## What does not port
 
@@ -193,6 +210,7 @@ Reject these in a contract query; they either fail in one path or defeat governa
   sample-value pattern
 - unqualified relations that depend on a session default catalog/schema
 - `SELECT *` — the output schema must be stable enough to type and render
+- `BINARY` parameters: AppKit sends them as a hex `STRING`, so the SQL needs `UNHEX(:p)`
 - Arrow formats on the metric route (rejected there; only `JSON_ARRAY`)
 - empty `{"and": []}` / `{"or": []}` filter groups (rejected with `400`)
 
@@ -213,5 +231,11 @@ dimension. Compare column names, types and values — not just row counts.
 - AppKit type generation (warehouse requirement, `--wait`, failure taxonomy, metric-view types) —
   `npx @databricks/appkit docs ./docs/development/type-generation.md`
 - `sql.*` binding helpers — `npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md`
-- Unity Catalog metric views (`WITH METRICS LANGUAGE YAML`, `MEASURE()`, DBR 17.2+) —
-  <https://docs.databricks.com/en/metric-views/>
+- Statement Execution API limits and parameter casting — the request types in
+  <https://github.com/databricks/databricks-sdk-go/blob/main/service/sql/model.go>
+- AppKit's numeric results, changed in 0.94.1 —
+  <https://github.com/databricks/appkit/pull/709>
+- Unity Catalog metric views (`WITH METRICS LANGUAGE YAML`, `MEASURE()`) —
+  <https://docs.databricks.com/aws/en/uc-semantics/metric-views>. They exist since Databricks
+  Runtime 16.4; [each later feature](https://docs.databricks.com/aws/en/uc-semantics/metric-views/feature-availability)
+  names its own minimum, and a SQL warehouse is always current.

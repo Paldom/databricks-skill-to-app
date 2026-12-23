@@ -93,13 +93,7 @@ def main() -> int:
 
     here = Path(__file__).resolve().parent
     fqn = f"{args.catalog}.{args.schema}"
-    steps: list[tuple[str, str]] = [
-        (
-            "create schema",
-            f"CREATE SCHEMA IF NOT EXISTS {fqn} "
-            f"COMMENT 'Worked example for databricks-skill-to-app'",
-        ),
-    ]
+    steps: list[tuple[str, str]] = []
     for f in sorted(here.glob("*.sql")):
         sql = f.read_text(encoding="utf-8").replace("demo.pnl_demo", fqn)
         steps.append((f.name, sql))

@@ -40,8 +40,8 @@
       "expected_behavior": [
         "keeps each block's copy to a headline number plus at most a sentence or two",
         "applies the bundled design tokens rather than inventing new colors or fonts",
-        "keeps the output a single self-contained HTML file with no CDN or external font requests",
-        "does not add a JavaScript charting library"
+        "keeps the output a single HTML file whose only external request is the pinned, integrity-checked chart library",
+        "does not add a second charting library"
       ]
     },
     {
@@ -61,6 +61,47 @@
         "changes the parameter values passed to the existing contract queries rather than editing the SQL inside the generated skill",
         "notes that editing the materialized copy breaks the hash manifest and must be done in the canonical contract",
         "re-materializes the generated skill from the contract after the change"
+      ]
+    },
+    {
+      "type": "quality",
+      "prompt": "turn reports/pnl into a report skill in skills/pnl-report",
+      "files": {
+        "reports/pnl/report.yaml": "version: 1.0.0\nname: pnl\ntitle: P&L\nowner: finance@example.com\nsemantic_layer:\n  allowed_catalogs: [main]\nparams:\n  - name: start_date\n    type: DATE\n    default: \"2026-01-01\"\n  - name: row_limit\n    type: INT\n    default: 10\n    max: 100\nblocks:\n  - key: summary\n    kind: kpi\n    title: At a glance\n    identity: service_principal\n    trust: certified\n  - key: my_accounts\n    kind: table\n    title: My accounts\n    identity: user\n    trust: certified\nguardrails:\n  max_rows: 1000\n  require_total_order: true\n",
+        "reports/pnl/queries/summary.sql": "-- @param start_date DATE\nSELECT ROUND(MEASURE(`Revenue`), 0) AS revenue, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date\n",
+        "reports/pnl/queries/my_accounts.obo.sql": "-- @param start_date DATE\n-- @param row_limit INT\nSELECT `Account` AS account, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date AND `Account Manager` = current_user\nGROUP BY ALL\nORDER BY net_result DESC, account\nLIMIT :row_limit\n"
+      },
+      "expected_behavior": [
+        "generates from the contract with the bundled generator instead of writing the SQL again",
+        "pins every contract file by hash, so the skill refuses to run on an edited copy",
+        "ships a runner, a renderer and routing evals beside the SKILL.md",
+        "names the contract version and says which block runs as the viewer"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "skills/pnl-report/SKILL.md",
+            "(?m)^description: .{100,}$"
+          ]
+        },
+        {
+          "file_regex": [
+            "skills/pnl-report/contract.manifest.json",
+            "\\\"queries/my_accounts\\.obo\\.sql\\\":\\s*\\\"[0-9a-f]{64}\\\""
+          ]
+        },
+        {
+          "file_regex": [
+            "skills/pnl-report/contract/queries/summary.sql",
+            "\\A-- @param start_date DATE\\nSELECT ROUND\\(MEASURE\\(`Revenue`\\), 0\\)"
+          ]
+        },
+        {
+          "file_regex": [
+            "skills/pnl-report/evals/evals.json",
+            "\\\"should_not_trigger\\\""
+          ]
+        }
       ]
     }
   ]

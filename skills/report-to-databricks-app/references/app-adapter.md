@@ -6,7 +6,7 @@ returns the contract's numbers or its own.
 **Contents:** [Division of labour](#division-of-labour) · [Where the files land](#where-the-files-land) ·
 [Scaffolding](#scaffolding) · [Type generation](#type-generation) ·
 [Metric views in the app](#metric-views-in-the-app) · [Binding parameters](#binding-parameters) ·
-[Execution identity and cache](#execution-identity-and-cache) · [The DAB](#the-dab) ·
+[Execution identity and cache](#execution-identity-and-cache) · [The bundle](#the-bundle) ·
 [CI gate](#ci-gate) · [Verifying](#verifying) · [Sources](#sources)
 
 ## Division of labour
@@ -29,6 +29,7 @@ apps/<app>/
 ├── config/queries/pnl_summary.sql        # copied byte-for-byte from the contract
 ├── config/queries/pnl_by_entity.obo.sql  # suffix preserved — it IS the identity declaration
 ├── config/metric-views/definitions.json  # copied from the contract
+├── config/**/metadata.generated.json     # generated with the types, committed
 ├── config/report.manifest.json           # contract version + SHA-256 per file (this skill)
 └── shared/appkit-types/*.d.ts            # generated, committed
 ```
@@ -39,11 +40,24 @@ query keys with no mapping table to keep in sync.
 ## Scaffolding
 
 Owned by `databricks-apps` — read `databricks apps manifest` and let that skill build the
-`databricks apps init` command. Only two choices are the adapter's business:
+`databricks apps init` command. Only three choices are the adapter's business:
 
 - **`--features analytics`.** A report is warehouse-backed aggregation, not sub-second lookup, so
   it does not need Lakebase. Adding a database to a read-only report is a decision to explain, not
   a default.
+- **The warehouse's auth mode follows the contract's identities.** `databricks apps init` binds the
+  warehouse to the service principal unless told otherwise, and an app without the `sql` user scope
+  gets no user token to run an `.obo.sql` query with.
+
+  | Blocks in the contract | Pass to `databricks apps init` (CLI 1.20.0 or newer) |
+  | --- | --- |
+  | all `identity: service_principal` | nothing, it is the default |
+  | some of each | `--set analytics.sql-warehouse.authMode=both` |
+  | all `identity: user` | `--set analytics.sql-warehouse.authMode=obo` |
+
+  An app that already exists needs `sql` in `user_api_scopes` under `resources.apps.<key>` in
+  `databricks.yml`. `databricks apps validate` checks the wiring, users consent once on their next
+  visit, and a workspace admin can restrict which scopes apps may ask for.
 - **A metric-view report also needs `config/metric-views/definitions.json`**, which the
   materializer writes — the analytics feature alone leaves the metric route dormant.
 
@@ -56,10 +70,10 @@ export DATABRICKS_WAREHOUSE_ID=<id>
 npx @databricks/appkit generate-types --wait
 ```
 
-- `--wait` in CI and production builds.
+- `--wait` in CI and production builds. It gives up after 300 seconds (`--wait-timeout` changes it).
 - **Commit** `shared/appkit-types/*.d.ts`. On a fresh CI checkout the generator tries the warehouse
   and falls back to the committed files only for *environmental* failures (auth, network, cold or
-  deleted warehouse, timeout), emitting a loud stderr warning. *Deterministic* failures — SQL syntax
+  deleted warehouse, timeout, no `SELECT` for the build identity), emitting a loud stderr warning. *Deterministic* failures — SQL syntax
   errors, HTTP 404 on the warehouse id, HTTP 400 — always crash the build, which is what you want:
   committed types must never hide a broken query.
 - For a metric-view app, `metric-views.d.ts` must already exist, or the environmental fallback
@@ -69,7 +83,8 @@ npx @databricks/appkit generate-types --wait
 ## Metric views in the app
 
 `config/metric-views/definitions.json` activates `POST /api/analytics/metric/:key` and the typed
-`useMetricView` hook. Without the file the route returns `404` for every key.
+`useMetricView` hook. Without the file the route returns `404` for every key; with a malformed one,
+`503`.
 
 The route builds the SQL itself — `SELECT MEASURE(...) ... GROUP BY ALL` — backtick-quoting the FQN
 and every identifier and binding filter values as parameters. So the app can offer measure and
@@ -98,11 +113,13 @@ const { data } = useAnalyticsQuery("pnl_summary", {
 - `LIMIT`/`OFFSET` need `INT`; `sql.number()` widens to `BIGINT` past 2^31 and the query then fails
   with `INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE`. Use `sql.int()` for row caps.
 - Pass `DECIMAL`/`NUMERIC` as strings via `sql.numeric()`.
-- `DECIMAL` and large `BIGINT` come back as **strings** even when the generated type says `number` —
-  `Number(row.amount)` before any arithmetic or formatting.
+- `useAnalyticsQuery` rows carry JS numbers from AppKit 0.94.1 on (strings before that), so a
+  `DECIMAL` past about 15 significant digits or a `BIGINT` past 2^53 arrives rounded. `CAST` it to
+  `STRING` in the contract when every digit counts.
+- `useMetricView` rows carry `string | null`. Handle `null`, then `Number(...)`, before any
+  arithmetic.
 - `:workspaceId` is server-injected and must not be annotated or bound.
-- Verify the helper surface with `npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md`;
-  the `databricks-apps` skill's SQL reference is stale on `sql.int()` / `sql.float()`.
+- Verify the helper surface with `npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md`.
 
 ## Execution identity and cache
 
@@ -118,9 +135,13 @@ silently converts a per-user, permission-respecting block into one query result 
 cache to everyone — the same numbers for every viewer, computed as a principal that may see more
 than they do. If the contract declares `identity: user`, the app file keeps the suffix.
 
-## The DAB
+Cached results are served for an hour by default. A report whose `max_lag` is shorter than that needs
+`analytics({ cache: { ttl: <seconds> } })`, or the app shows numbers the report would call stale.
 
-Deploying the app through a bundle is what makes the whole thing reproducible. `databricks-dabs`
+## The bundle
+
+Deploying the app through a Declarative Automation Bundle (formerly Databricks Asset Bundle, DAB) is
+what makes the whole thing reproducible. `databricks-dabs`
 owns the details; the report-specific parts are:
 
 - the app resource pointing at the app source path;
@@ -134,8 +155,11 @@ Validate with `databricks bundle validate --strict --target <target>` before dep
 
 ## CI gate
 
+Commit a copy of `materialize_app.py` to the repo (the examples here use `ci/`): a CI runner has no
+skill folder. It needs PyYAML.
+
 ```bash
-python3 scripts/materialize_app.py --contract reports/<name> --app apps/<app> --check
+python3 ci/materialize_app.py --contract reports/<name> --app apps/<app> --check
 ```
 
 Exit 1 on any of: a hand-edited app copy, a stale copy after the contract moved, a contract version
@@ -168,4 +192,6 @@ Different numbers with an in-sync manifest point at identity or freshness before
 - `sql.*` binding helpers — `npx @databricks/appkit docs ./docs/api/appkit/Variable.sql.md`
 - Databricks Apps platform and CLI — the `databricks-apps` skill and
   <https://docs.databricks.com/dev-tools/databricks-apps/>
+- User authorization, scopes and consent —
+  <https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth>
 - Bundles — <https://docs.databricks.com/dev-tools/bundles/>

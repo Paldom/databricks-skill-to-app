@@ -8,12 +8,13 @@ same library `@databricks/appkit-ui` depends on. Hand the identical `option` to
 `<ReactECharts option={...} />` inside AppKit and you get the same chart. One definition, two
 consumers.
 
-ECharts also needs no framework: one script, where a React-based chart library needs four
-(React + ReactDOM + prop-types + the library, ~657 KB against ECharts' 493 KB `simple` build).
+ECharts also needs no framework: one script, where a React-based chart library needs four. The
+`common` build (715 KB, 240 KB over the wire) is the smallest that carries the SVG renderer, tooltip
+and legend used here.
 
-**The trade this makes.** The chart runtime comes from a CDN, pinned exactly, so the plots need
-the network. Figures, tables, states and provenance are in the file and render
-without it, and every chart slot carries a visible fallback rather than going silently blank. If a
+**The trade this makes.** The chart runtime comes from a CDN, pinned to a version and a hash, so the
+plots need the network. Figures, tables, states and provenance are in the file and render
+without it, and every chart slot shows its rows as a table rather than going silently blank. If a
 report must draw offline, that is an argument for inlining the runtime, not for hoping.
 
 **Contents:** [Rules that matter](#rules-that-matter) · [Tokens](#tokens) ·
@@ -29,8 +30,8 @@ The default failure is a wall of grey prose with a table at the bottom. Four rul
 2. **No paragraph. Two sentences maximum, anywhere.**
 3. **Colour does two jobs.** Blue is the business, red is money leaving. Nothing else gets a hue,
    and direction never depends on one.
-4. **Everything except the plots renders without the network**, and the plots say so when they
-   cannot draw.
+4. **Everything except the plots renders without the network**, and a plot that cannot draw becomes
+   a table.
 
 ## Tokens
 
@@ -62,7 +63,7 @@ System font stack only — no webfont, so type renders the same with or without 
 | body | 14px | sentence case throughout; tracked uppercase kickers are the dated tell |
 | stat value | clamp(21px, 1.7vw, 27px), weight 600 | `tabular-nums`, −0.02em tracking |
 | card title | 15px, weight 600 | one per card, sentence case |
-| chart tick | 15px | above the legibility floor; Recharts defaults lower |
+| chart tick | 15px | above the legibility floor; ECharts defaults to 12px |
 | table | 14px | numeric cells right-aligned and tabular |
 
 Numbers are always `font-variant-numeric: tabular-nums`. Proportional digits make two figures of
@@ -84,7 +85,8 @@ If a sentence explains what the number already says, delete the sentence.
 The summary is the only text a model writes, and the part a reader is most likely to quote, so it
 carries the strictest rules:
 
-- **Set as a note, not a widget.** It sits at the foot of its own card — no separate panel, no
+- **Set as a note, not a widget.** It sits at the foot of its own card (a KPI block's note sits
+  under the row of stat cards) — no separate panel, no
   left border, no pill chips. It should read as that block's takeaway.
 - **Still attributed.** One small `AI` mark precedes it, and screen readers get the full
   "AI-generated summary" prefix. A reader must always be able to tell model prose from contract
@@ -114,9 +116,12 @@ ECharts, styled to shadcn's chart conventions: horizontal-only dashed `splitLine
 - **`animation: false` everywhere.** An animated series is mid-flight when a screenshot, print or
   PDF is taken, so a static capture of an animated chart is blank or half-drawn. Not a preference.
 - **Axis labels at 15px**, not the ~12px chart libraries default to, which is under the floor.
-- **A padded axis is labelled as one.** A narrow band on an auto axis reads flat, so the domain is
+- **Bars start at zero.** A bar's length is its value, so a cut axis makes 2.7M look like half of
+  3.5M.
+- **A padded area axis is labelled as one.** A narrow band reads flat from zero, so the domain is
   padded and rounded to a nice step — and the caption says "not zero-based" out loud. A silent
   axis break is the thing to avoid, not a stated one.
+- **Two or more measures get a legend.** One measure is named by the card title.
 - Direction is never colour alone: negative figures carry a sign and a red token together.
 
 ## States
@@ -127,8 +132,12 @@ A block never disappears. Silence reads as "zero" and that is the most expensive
 | --- | --- |
 | `ok` | normal |
 | `empty` | title plus "No rows for the selected parameters" in muted italic |
-| `partial` | normal, preceded by a flagged line naming the truncation or cap |
+| `partial` | normal, with a flagged line naming the truncation or cap |
 | `error` | flagged panel with the word "Failed" and the error string, still in document order |
+
+KPI and narrative blocks show one row. If the query returned more, a flagged line says so. A contract
+with a `max_lag` but no readable watermark gets one too: freshness that could not be checked is not
+freshness.
 
 An unrecognised status is treated as an error. Rendering an unknown state as data is how a broken
 block gets read as a real number.
@@ -142,8 +151,9 @@ The audit trail travels with the artifact; it just does not take up the reader's
 - One HTML file. Styles inline, no `@import`, no webfont.
 - A `Content-Security-Policy` meta tag allows scripts only from the pinned CDN origin and blocks
   everything else, including `connect-src` — the chart runtime may draw, it may not phone home.
-- Library versions are pinned exactly. A floating version would change the report under you.
-- `@media print` sets landscape, forces black-on-white, and avoids breaking a block across pages.
+- The library is pinned to a version and a hash. A floating version would change the report under
+  you, and a changed file on the CDN does not run.
+- `@media print` sets landscape, drops the dark palette, and avoids breaking a block across pages.
 - The HTML is a data extract. Treat it like the rows it contains: do not commit it, and mind where
   it gets emailed.
 
@@ -159,5 +169,5 @@ rather than editing the shipped stylesheet.
 ## Accessibility
 
 - Direction is never colour-only: the deviation carries a sign, the flag carries a word.
-- Every chart has `role="img"` and an `aria-label` naming the block.
+- Every drawn chart has `role="img"` and an `aria-label` that reads out its values.
 - Body contrast is 4.5:1 or better in both palettes; muted text is reserved for labels, never data.

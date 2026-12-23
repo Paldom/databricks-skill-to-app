@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -141,6 +142,27 @@ def yaml_quote(text: str) -> str:
     return '"' + text.replace('"', '\\"') + '"'
 
 
+def edited_description(out: Path) -> str | None:
+    """The `description:` value someone rewrote by hand, or None while it is still the generated one.
+
+    Routing lives in that line, so regenerating after a contract change must not undo the rewrite.
+    """
+    import yaml
+
+    skill, report = out / "SKILL.md", out / "contract" / "report.yaml"
+    if not (skill.is_file() and report.is_file()):
+        return None
+    found = re.search(r"^description: (.+)$", skill.read_text(encoding="utf-8"), re.MULTILINE)
+    try:
+        spec = yaml.safe_load(report.read_text(encoding="utf-8"))
+        name, title, version = str(spec["name"]), str(spec["title"]), str(spec["version"])
+    except (yaml.YAMLError, KeyError, TypeError):
+        return found[1] if found else None
+    title = " ".join(title.split())
+    generated = yaml_quote(build_description(title, name, version))
+    return found[1] if found and found[1] != generated else None
+
+
 def generate(
     contract: Path, out: Path, validator: Path | None, skip_validate: bool, force: bool = False
 ) -> int:
@@ -184,6 +206,8 @@ def generate(
     if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", skill_name):
         die(f"the output folder name {skill_name!r} must be kebab-case — it becomes the skill name")
 
+    kept_description = edited_description(out)
+
     # --- materialize the contract -------------------------------------------------------
     dest_contract = out / "contract"
     if dest_contract.exists():
@@ -192,7 +216,10 @@ def generate(
     shutil.copy2(contract / "report.yaml", dest_contract / "report.yaml")
     for sub in ("queries", "metric-views"):
         if (contract / sub).is_dir():
-            shutil.copytree(contract / sub, dest_contract / sub)
+            # Dotfiles would be hashed here, then missing from a clone that ignores them.
+            shutil.copytree(
+                contract / sub, dest_contract / sub, ignore=shutil.ignore_patterns(".*")
+            )
 
     files = {
         str(p.relative_to(dest_contract)): sha256(p)
@@ -234,8 +261,10 @@ def generate(
         )
         or "| _none_ | | |"
     )
+    # The defaults end up in a command people paste, so quote them for the shell.
     param_flags = "".join(
-        f"     --param {p.get('name')}={p.get('default', '<value>')} \\\n" for p in params
+        f"     --param {shlex.quote(p['name'] + '=' + p.get('default', '<value>'))} \\\n"
+        for p in params
     )
 
     description = build_description(title, name, version)
@@ -249,7 +278,7 @@ def generate(
     skill_md = (ASSETS / "SKILL.md.tmpl").read_text(encoding="utf-8")
     for token, value in (
         ("{{SKILL_NAME}}", skill_name),
-        ("{{DESCRIPTION}}", yaml_quote(description)),
+        ("{{DESCRIPTION}}", kept_description or yaml_quote(description)),
         ("{{REPORT_TITLE}}", title),
         ("{{REPORT_NAME}}", name),
         ("{{VERSION}}", version),
@@ -262,9 +291,16 @@ def generate(
     (out / "SKILL.md").write_text(skill_md, encoding="utf-8")
 
     (out / "evals").mkdir(parents=True, exist_ok=True)
-    (out / "evals" / "evals.json").write_text(
-        json.dumps(render_evals(skill_name, title), indent=2) + "\n", encoding="utf-8"
-    )
+    evals = out / "evals" / "evals.json"
+    kept = ["the edited description"] if kept_description else []
+    if evals.is_file():
+        kept.append("evals/evals.json")
+    else:
+        evals.write_text(
+            json.dumps(render_evals(skill_name, title), indent=2) + "\n", encoding="utf-8"
+        )
+    if kept:
+        print(f"kept {' and '.join(kept)}")
 
     print(
         f"OK: generated {out} from {name} v{version} ({len(blocks)} block(s), {len(files)} contract file(s))"
@@ -360,6 +396,43 @@ guardrails:
             problems.append("a drifted contract copy was not detected by the manifest check")
         sys.path.pop(0)
 
+        # The renderer runs from scripts/ here, beside no assets of its own.
+        for script in ("run_report.py", "render_report.py"):
+            check = subprocess.run(
+                [sys.executable, str(out / "scripts" / script), "--selftest"],
+                capture_output=True,
+                text=True,
+            )
+            if check.returncode != 0:
+                problems.append(
+                    f"the generated {script} fails its self-test: {check.stderr[-300:]}"
+                )
+
+        # Regenerating after a contract change keeps what people tuned, and refreshes the rest.
+        regenerated = Path(tmp) / "demo-report"
+        for version, tuned in (("2.2.0", False), ("2.3.0", True)):
+            text = contract_yaml.replace("2.1.0", version).replace(
+                '"2026-01-01"', '"R&D; touch pwned"'
+            )
+            (contract / "report.yaml").write_text(text, encoding="utf-8")
+            (contract / "queries" / ".DS_Store").write_bytes(b"\0")
+            if tuned:
+                page = (regenerated / "SKILL.md").read_text(encoding="utf-8")
+                page = re.sub(r"(?m)^description: .*$", 'description: "Tuned."', page)
+                (regenerated / "SKILL.md").write_text(page, encoding="utf-8")
+                (regenerated / "evals" / "evals.json").write_text("{}", encoding="utf-8")
+            generate(contract, regenerated, None, skip_validate=True, force=True)
+            page = (regenerated / "SKILL.md").read_text(encoding="utf-8")
+            if ('description: "Tuned."' in page) != tuned or f"v{version}" not in page:
+                problems.append(f"regenerating (tuned={tuned}) mishandled the description")
+            if tuned and (regenerated / "evals" / "evals.json").read_text(encoding="utf-8") != "{}":
+                problems.append("regenerating overwrote tuned evals")
+            if "--param 'start_date=R&D; touch pwned'" not in page:
+                problems.append("a default with shell characters was not quoted in the command")
+            if ".DS_Store" in (regenerated / "contract.manifest.json").read_text(encoding="utf-8"):
+                problems.append("a system file was hashed into the contract manifest")
+        (contract / "report.yaml").write_text(contract_yaml, encoding="utf-8")
+
         # Generating into the contract's own tree would delete the source before copying it.
         try:
             generate(contract, contract / "nested", None, skip_validate=True)
@@ -423,7 +496,11 @@ def main() -> int:
     ap.add_argument(
         "--skip-validate", action="store_true", help="only if the validator already exited 0"
     )
-    ap.add_argument("--force", action="store_true", help="replace a non-empty output folder")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="regenerate a non-empty output folder; keeps its evals and an edited description",
+    )
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 

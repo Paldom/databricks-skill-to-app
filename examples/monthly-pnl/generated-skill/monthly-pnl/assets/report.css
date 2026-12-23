@@ -1,8 +1,8 @@
-/* Governed report design system — shadcn/ui tokens, Recharts charts.
+/* Governed report design system — shadcn/ui tokens, Apache ECharts charts.
  *
- * This deliberately mirrors what the Databricks App consumer already is: React, Recharts, and
- * shadcn's token names. A chart written here moves to AppKit by deleting the CDN script tags —
- * the component code is the same. That is the reason for the shape of this file.
+ * This mirrors what the Databricks App consumer already is: shadcn's token names and ECharts, the
+ * library @databricks/appkit-ui itself depends on. An ECharts `option` written here renders
+ * unchanged via <ReactECharts> in AppKit. That is the reason for the shape of this file.
  *
  * Colour does two jobs and no others: blue for the business, red for money leaving. Direction is
  * never encoded by colour alone — every figure carries a sign and an arrow too.
@@ -27,7 +27,7 @@
   --down:oklch(0.577 0.245 27.325);
 }
 
-@media (prefers-color-scheme:dark){
+@media screen and (prefers-color-scheme:dark){
   :root{
     --background:oklch(0.145 0 0); --foreground:oklch(0.985 0 0);
     --card:oklch(0.205 0 0); --card-foreground:oklch(0.985 0 0);
@@ -59,6 +59,7 @@ body{
 .page-head{display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap}
 .page-head h1{margin:0; font-size:22px; font-weight:600; letter-spacing:-.02em}
 .page-head p{margin:2px 0 0; font-size:14px; color:var(--muted-foreground)}
+.page-head .alert{color:var(--destructive)}
 
 /* Freshness as a 12-segment spine: the filled run is the data you actually have. */
 .timeframe{display:grid; justify-items:end; gap:6px}
@@ -101,9 +102,9 @@ body{
 /* ---------- charts ---------- */
 
 .chart-box{height:clamp(180px,34vh,420px); margin-top:8px}
-/* If the chart runtime is unavailable the slot would be silently blank — say so instead. */
-.chart-fallback{display:flex; align-items:center; height:100%; margin:0;
-  font-size:14px; color:var(--destructive)}
+/* If the chart runtime is unavailable the slot would be silently blank — say so, and show the rows. */
+.chart-box:has(.chart-fallback){height:auto}
+.chart-fallback{margin:0; font-size:14px; color:var(--destructive)}
 
 /* ---------- the AI sentence: a note, not a widget ---------- */
 

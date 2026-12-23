@@ -62,6 +62,43 @@
         "explains that committed generated types and the hash manifest are what make the gate meaningful",
         "does not rely on code review alone to catch the edit"
       ]
+    },
+    {
+      "type": "quality",
+      "prompt": "wire reports/pnl into apps/pnl-app so the app runs the same queries, no deploy yet",
+      "files": {
+        "reports/pnl/report.yaml": "version: 1.2.0\nname: pnl\ntitle: P&L\nowner: finance@example.com\nsemantic_layer:\n  allowed_catalogs: [main]\nparams:\n  - name: start_date\n    type: DATE\n    default: \"2026-01-01\"\n  - name: row_limit\n    type: INT\n    default: 10\n    max: 100\nblocks:\n  - key: summary\n    kind: kpi\n    title: At a glance\n    identity: service_principal\n    trust: certified\n  - key: my_accounts\n    kind: table\n    title: My accounts\n    identity: user\n    trust: certified\nguardrails:\n  max_rows: 1000\n  require_total_order: true\n",
+        "reports/pnl/queries/summary.sql": "-- @param start_date DATE\nSELECT ROUND(MEASURE(`Revenue`), 0) AS revenue, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date\n",
+        "reports/pnl/queries/my_accounts.obo.sql": "-- @param start_date DATE\n-- @param row_limit INT\nSELECT `Account` AS account, ROUND(MEASURE(`Net Result`), 0) AS net_result\nFROM main.finance.pnl_metrics\nWHERE `Booked Month` >= :start_date AND `Account Manager` = current_user\nGROUP BY ALL\nORDER BY net_result DESC, account\nLIMIT :row_limit\n",
+        "apps/pnl-app/databricks.yml": "bundle:\n  name: pnl-app\n\nresources:\n  apps:\n    app:\n      name: \"pnl-app\"\n      source_code_path: ./\n      resources:\n        - name: analytics-sql-warehouse\n          sql_warehouse:\n            id: ${var.warehouse_id}\n            permission: CAN_USE\n\nvariables:\n  warehouse_id:\n    description: SQL warehouse for the analytics plugin\n",
+        "apps/pnl-app/package.json": "{\n  \"name\": \"pnl-app\",\n  \"private\": true,\n  \"dependencies\": { \"@databricks/appkit\": \"0.117.0\", \"@databricks/appkit-ui\": \"0.117.0\" }\n}\n"
+      },
+      "expected_behavior": [
+        "copies the contract's SQL unchanged, keeping the .obo.sql suffix",
+        "records the contract version and a hash per file, so drift can be checked later",
+        "gives the app the sql user scope, because my_accounts runs as the viewer and has no token without it",
+        "does not deploy, and does not write a second version of the queries in the app"
+      ],
+      "checks": [
+        {
+          "file_regex": [
+            "apps/pnl-app/config/queries/my_accounts.obo.sql",
+            "\\A-- @param start_date DATE\\n-- @param row_limit INT\\nSELECT `Account` AS account"
+          ]
+        },
+        {
+          "file_regex": [
+            "apps/pnl-app/config/report.manifest.json",
+            "\\\"contract_version\\\":\\s*\\\"1\\.2\\.0\\\""
+          ]
+        },
+        {
+          "file_regex": [
+            "apps/pnl-app/databricks.yml",
+            "user_api_scopes:\\s*(?:\\n\\s*- .*)*?(?:\\n\\s*- |\\[\\s*)[\\\"']?sql\\b"
+          ]
+        }
+      ]
     }
   ]
 }

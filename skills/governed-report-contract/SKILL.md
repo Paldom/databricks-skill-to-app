@@ -63,6 +63,9 @@ translation**.
    databricks experimental aitools tools discover-schema --profile <PROFILE> main.finance.pnl_metrics
    ```
 
+   On a metric view, `discover-schema` lists the columns and then prints errors for sample data and
+   null counts, because it probes with `SELECT *`. The column list is what you came for.
+
    If no metric view exists and the user wants one, stop and route to `databricks-metric-views`,
    then come back.
 
@@ -123,8 +126,7 @@ translation**.
    ```
 
    The path is `/api/2.0/sql/statements/` — **not** `/api/2.0/sql/statements/execute`, which returns
-   `No API found for 'POST /sql/statements/execute'`. (The `databricks-metric-views` skill's CLI
-   example uses the `/execute` form; it does not work.)
+   `No API found for 'POST /sql/statements/execute'`.
 
    Poll `GET /api/2.0/sql/statements/<id>` until `status.state` is terminal, then follow
    `result.next_chunk_internal_link` until it is absent — stopping at the first chunk silently
@@ -134,9 +136,11 @@ translation**.
    when the caller is that user:
 
    ```bash
-   databricks api post /api/2.0/sql/statements/execute --profile <PROFILE> \
-     --json '{"warehouse_id": "<WH>", "statement": "SELECT current_user() AS principal"}'
+   databricks api post /api/2.0/sql/statements/ --profile <PROFILE> \
+     --json '{"warehouse_id": "<WH>", "statement": "SELECT session_user() AS principal"}'
    ```
+
+   A service principal comes back as its UUID, not a name.
 
 7. **Record evidence, not data.** Keep the statement id, the returned column schema, the row count,
    the watermark and the contract version. Do not commit result rows — a governed report's output
@@ -168,10 +172,11 @@ translation**.
   can be audited and permission-checked. Interpolating either is an injection hole, and the
   validator fails the build.
 - **A shared cache over identity-dependent SQL.** `<key>.sql` results are cached across every user.
-  If the query calls `current_user()`, `is_member()`, or reads a dynamic view, one user's slice gets
-  served to everyone. Such a block must be `identity: user` / `.obo.sql`; the validator enforces it.
+  If the query calls `session_user()` or `is_member()` (`current_user` works without parentheses
+  too), or reads a dynamic view, one user's slice gets served to everyone. Such a block must be
+  `identity: user` / `.obo.sql`. The validator catches the functions; a dynamic view it cannot see.
 - **Assuming the filename enforces identity.** It does inside AppKit. In a headless run the query
-  executes as whatever credential the CLI profile holds, so attest with `SELECT current_user()`
+  executes as whatever credential the CLI profile holds, so attest with `SELECT session_user()`
   instead of trusting the suffix.
 - **The semantic layer moving under the contract.** `CREATE OR REPLACE VIEW ... WITH METRICS` can
   redefine a measure without touching a single contract file. Pin the metric view's owner in
@@ -188,8 +193,12 @@ translation**.
   says nothing about the data. Freshness comes from a watermark query against the source.
 - **Unqualified relations.** They resolve against whatever default catalog the session happens to
   have, which is how a dev report quietly reads production.
-- **DECIMAL and big BIGINT arrive as strings** in both paths, even when generated types say
-  `number`. Coerce at the edge; never round-trip money through a float.
+- **A number's type depends on the path.** The Statement Execution API and AppKit's metric route
+  return strings. AppKit's query route returns JS numbers since 0.94.1, which silently rounds a
+  `DECIMAL` past about 15 digits or a `BIGINT` past 2^53: `CAST` those to `STRING` in the contract.
+  Never round-trip money through a float.
+- **A result over 25 MiB.** `INLINE` disposition aborts the statement instead of truncating it.
+  Aggregate or lower the row cap; a report block should never be near it.
 
 ## References
 

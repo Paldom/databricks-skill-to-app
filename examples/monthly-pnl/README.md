@@ -1,26 +1,26 @@
 # Worked example: Monthly P&L
 
-One governed contract, two consumers, the same numbers. Everything here was built and run against
-a real workspace — the sample report and result envelope are actual output, not mock-ups.
+One governed contract, two consumers, the same numbers. The queries were built and run against a
+real workspace: the result envelope is actual output, and the sample report is rendered from it.
 
 ```
 examples/monthly-pnl/
-├── databricks.yml                  # DAB: recreates the semantic layer + the app
-├── setup/                          # synthetic P&L fact table + the metric view
+├── databricks.yml                  # Declarative Automation Bundle: the semantic layer + the app
+├── setup/                          # schema, synthetic P&L fact table, metric view
 ├── reports/monthly-pnl/            # THE CONTRACT - the single definition of the numbers
 │   ├── report.yaml
 │   ├── queries/*.sql               # parametric, -- @param annotated, read-only
 │   └── metric-views/definitions.json
 ├── generated-skill/monthly-pnl/    # consumer 1: produced by report-skill-builder
 ├── app/config/                     # consumer 2: produced by report-to-databricks-app
-├── report-1080p.css                # example-only: locks the sheet to one 1920x1080 screen
-├── report-sample.html              # real rendered output
+├── report-sample.html              # the rendered report
 └── run-sample.json                 # the result envelope it was rendered from
 ```
 
 ## Recreate it
 
-Pick your own profile — nothing here selects one for you.
+Pick your own profile — nothing here selects one for you. You need a Unity Catalog catalog named
+`demo` in which you may create a schema.
 
 ```bash
 PROFILE=<your-profile>
@@ -64,26 +64,26 @@ python3 examples/monthly-pnl/generated-skill/monthly-pnl/scripts/run_report.py \
 
 python3 examples/monthly-pnl/generated-skill/monthly-pnl/scripts/render_report.py \
   --envelope /tmp/pnl.json --out /tmp/pnl.html \
-  --extra-css examples/monthly-pnl/report-1080p.css \
-  --summary margin_trend="Margin held inside a 4.8 point band all year, bottoming in January before seven straight months of recovery." \
-  --summary pnl_by_entity="AMER books the most revenue on the thinnest margin; APAC earns the widest margin on the smallest book."
+  --summary 'margin_trend=Margin held inside a 4.8 point band all year, bottoming in January before seven straight months of recovery.' \
+  --summary 'pnl_by_entity=AMER books the most revenue on the thinnest margin; APAC earns the widest margin on the smallest book.'
 ```
 
-`report-1080p.css` is example-only: it locks the sheet to a single 1920x1080 screen. The skill's
-own stylesheet is a flowing document that works at any width, so the viewport decision lives here
-and is layered on with `--extra-css`.
+No workspace at hand? Pass `examples/monthly-pnl/run-sample.json` as the `--envelope` and skip the
+runner: rendering needs no warehouse.
 
-**4. Consumer two — the app:**
+**4. Consumer two — the app.** `app/config/` is what this command writes. For an app you scaffolded
+yourself, point `--app` at its folder and add `--prune` to clear the template's sample queries:
 
 ```bash
 python3 skills/report-to-databricks-app/scripts/materialize_app.py \
   --contract examples/monthly-pnl/reports/monthly-pnl --app examples/monthly-pnl/app
 ```
 
-Scaffold the AppKit project itself with the `databricks-apps` skill
-(`databricks apps manifest` → `databricks apps init --features analytics`), point
-`source_code_path` at it, then `npx @databricks/appkit generate-types --wait` and build the screens
-with `databricks-app-design`.
+Only the contract's files are here, so the bundle's app resource has nothing to run yet. Scaffold the
+AppKit project itself with the `databricks-apps` skill (`databricks apps manifest` → `databricks apps
+init --features analytics`), point `source_code_path` at it, then run
+`npx @databricks/appkit generate-types --wait` in that folder and build the screens with
+`databricks-app-design`.
 
 ## What the example is actually demonstrating
 
@@ -94,10 +94,8 @@ with `databricks-app-design`.
 - **`ORDER BY` names the SELECT alias.** `ORDER BY MEASURE(...)` fails with
   `METRIC_VIEW_INVALID_MEASURE_FUNCTION_INPUT`; the tie-breaker column is what makes `LIMIT`
   deterministic rather than an arbitrary sample.
-- **A narrow-range ratio gets re-based, not truncated.** Twelve months of margin between 41.9 and
-  46.7 are indistinguishable as zero-based bars. The chart plots each month against the period
-  average, states that baseline on the chart, and labels every point with its actual value and
-  signed difference — a declared re-basing rather than a silent axis break.
+- **A cut axis is declared.** Twelve months of margin between 41.9 and 46.7 look flat from zero, so
+  the area chart runs from 40 to 50 and says so under the plot. Bars always start at zero.
 - **Freshness is a rail, not a field.** The header spine shows one segment per month with the
   covered run filled, so a source that stopped loading halfway is visible at a glance. Full
   provenance (contract version, principal, per-block status) rides along as an HTML comment.
@@ -110,6 +108,8 @@ with `databricks-app-design`.
 ## Caveats
 
 - The data is synthetic and deterministic. It is not a real P&L and the entity names are invented.
+- It ends in August 2026 and the contract allows 45 days of lag, so a report you run today is marked
+  stale. That is the freshness check working. The committed sample shows the report as of 14 August.
 - `report-sample.html` and `run-sample.json` are committed as illustration. Real report output is a
   data extract — keep it out of version control.
 - The example deploys into the `demo` catalog. Change it and you must change the contract's

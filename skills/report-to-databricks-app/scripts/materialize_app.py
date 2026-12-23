@@ -7,7 +7,7 @@ Copies the contract's trusted queries into `config/queries/` byte-for-byte (pres
 still running the contract it claims to.
 
 Usage:
-    python3 materialize_app.py --contract reports/monthly-pnl --app apps/pnl-app
+    python3 materialize_app.py --contract reports/monthly-pnl --app apps/pnl-app --prune
     python3 materialize_app.py --contract reports/monthly-pnl --app apps/pnl-app --check
     python3 materialize_app.py --selftest
 
@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import sys
@@ -140,15 +141,29 @@ def load_manifest(manifest_path: Path) -> dict[str, str]:
     return {"__version__": str((data or {}).get("contract_version") or ""), **files}
 
 
-def materialize(contract: Path, app: Path, check_only: bool) -> int:
+def materialize(contract: Path, app: Path, check_only: bool, prune: bool = False) -> int:
     if not (contract / "report.yaml").is_file():
         die(f"{contract}/report.yaml not found")
     version = load_version(contract)
     sources = contract_files(contract)
     manifest_path = app / "config" / MANIFEST_NAME
+    # A linked folder would send every copy and delete below into someone else's directory.
+    reject_symlinks([app / "config" / d for d in ("", "queries", "metric-views")])
+
+    # Until a manifest exists, SQL already in the app is somebody's work and not our leftovers.
+    foreign = []
+    if not manifest_path.is_file():
+        foreign = [
+            rel
+            for rel in sorted(app_query_files(app))
+            if rel not in sources or sha256(app_target(app, rel)) != sha256(sources[rel])
+        ]
 
     if check_only:
         if not manifest_path.is_file():
+            for rel in foreign:
+                fate = "overwrite" if rel in sources else "delete"
+                print(f"DRIFT {rel}: not the contract's — --prune would {fate} it", file=sys.stderr)
             print(
                 f"FAIL: {manifest_path} missing — the app was never materialized from a contract",
                 file=sys.stderr,
@@ -190,6 +205,14 @@ def materialize(contract: Path, app: Path, check_only: bool) -> int:
         print(f"OK: app is in sync with contract v{version} ({len(sources)} file(s))")
         return 0
 
+    if foreign and not prune:
+        die(
+            "this app already has files of its own that would be deleted or overwritten:\n  "
+            + "\n  ".join(foreign)
+            + "\nMove what you need into the contract, then pass --prune to replace the rest "
+            "(a fresh scaffold's sample queries are safe to prune)"
+        )
+
     # Everything below mutates the app, so validate the old manifest first — a manifest that
     # cannot be trusted must never drive a delete.
     previous = load_manifest(manifest_path) if manifest_path.is_file() else {}
@@ -219,7 +242,8 @@ def materialize(contract: Path, app: Path, check_only: bool) -> int:
             {
                 "contract": contract.name,
                 "contract_version": version,
-                "source": str(contract),
+                # Relative, so the committed manifest names no one's home directory.
+                "source": Path(os.path.relpath(contract, app)).as_posix(),
                 "files": files,
             },
             indent=2,
@@ -255,6 +279,37 @@ def selftest() -> int:
         )
         app = Path(tmp) / "app"
 
+        # First contact with an app that has its own SQL: name it, delete it only when told to.
+        own = app / "config" / "queries" / "mine.sql"
+        own.parent.mkdir(parents=True)
+        own.write_text("SELECT 1\n", encoding="utf-8")
+        same_name = own.with_name("a.sql")
+        same_name.write_text("SELECT 'theirs'\n", encoding="utf-8")
+        try:
+            materialize(contract, app, False)
+            problems.append("an app's own query was overwritten without --prune")
+        except SystemExit as exc:
+            kept = same_name.read_text(encoding="utf-8") == "SELECT 'theirs'\n"
+            if exc.code != 2 or not own.is_file() or not kept:
+                problems.append("an app's own query was not left alone")
+        if materialize(contract, app, False, prune=True) != 0 or own.is_file():
+            problems.append("--prune did not clear the ungoverned query")
+
+        # A linked queries folder must not turn the cleanup loose on another directory.
+        shared = Path(tmp) / "shared"
+        shared.mkdir()
+        (shared / "theirs.sql").write_text("SELECT 1\n", encoding="utf-8")
+        linked = Path(tmp) / "linked"
+        (linked / "config").mkdir(parents=True)
+        (linked / "config" / "queries").symlink_to(shared, target_is_directory=True)
+        try:
+            materialize(contract, linked, False, prune=True)
+            problems.append("a symlinked config/queries was followed")
+        except SystemExit:
+            pass
+        if not (shared / "theirs.sql").is_file():
+            problems.append("BLOCKER: a file outside the app was deleted through a symlink")
+
         if materialize(contract, app, False) != 0:
             problems.append("first materialization failed")
         if not (app / "config" / "queries" / "b.obo.sql").is_file():
@@ -265,6 +320,8 @@ def selftest() -> int:
             problems.append("metric-view definitions were not bound")
         if materialize(contract, app, True) != 0:
             problems.append("check mode reported drift immediately after materializing")
+        if tmp in (app / "config" / MANIFEST_NAME).read_text(encoding="utf-8"):
+            problems.append("the manifest records an absolute path")
 
         # A hand-edited app copy must fail the gate.
         (app / "config" / "queries" / "a.sql").write_text("SELECT 999 AS n\n", encoding="utf-8")
@@ -333,7 +390,7 @@ def selftest() -> int:
         return 1
     print(
         "OK: self-test passed (copy, obo suffix, hand-edit, stale copy, version bump, removal, "
-        "ungoverned SQL, manifest path traversal, duplicate query key)"
+        "ungoverned SQL, first-run prune, symlinks, manifest path traversal, duplicate query key)"
     )
     return 0
 
@@ -347,6 +404,11 @@ def main() -> int:
     ap.add_argument(
         "--check", action="store_true", help="verify only; exit non-zero on drift (use in CI)"
     )
+    ap.add_argument(
+        "--prune",
+        action="store_true",
+        help="first run only: replace SQL already in the app with the contract's",
+    )
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -354,7 +416,7 @@ def main() -> int:
         return selftest()
     if not args.contract or not args.app:
         ap.error("--contract and --app are required (or pass --selftest)")
-    return materialize(args.contract.resolve(), args.app.resolve(), args.check)
+    return materialize(args.contract.resolve(), args.app.resolve(), args.check, args.prune)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,68 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Security
+- Report page: a value containing `--->` (a watermark, a title, an owner) closed the provenance
+  comment and became live markup, script included. It is now escaped. Re-generate report skills and
+  re-render any report built from data you do not control.
+- Report page: ECharts now loads with an integrity hash, so a changed file on the CDN does not run.
+  It moved from 6.0.0 to 6.1.0, the version AppKit ships. That release also fixes CVE-2026-45249, in
+  a chart type the report does not use.
+- `governed-report-contract`: the check for viewer-dependent SQL in a shared cache missed
+  `current_user` and `session_user` written without parentheses, `user()` and
+  `user_identity_attribute_values()`. The catalog allowlist missed tables after a comma.
+- `report-to-databricks-app`: materializing into an app with its own SQL deleted those files without
+  asking. The first run now stops and lists them; `--prune` replaces them. A symlinked
+  `config/queries` is refused; before, the cleanup deleted files in the folder it pointed to.
+- The result envelope and the report are written readable by you only.
+
+### Fixed
+- Report page: a KPI block dropped its AI summary, its `Partial` flag and every row after the first
+  without a word. The summary and the flags now sit under the stat cards.
+- Report page: large `DOUBLE` values showed as `1.604847408E9`; `SMALLINT` and `TINYINT` were
+  treated as text; one `NaN` in a series blanked every chart; text that looked like `{{BLOCKS}}` was
+  expanded.
+- Report page: bar charts start at zero. A cut axis made 2.7M look like half of 3.5M.
+- Report page: tooltips and SVG output never worked, because the ECharts build in use did not include
+  them. Charts now also have screen-reader labels, and a legend when they show several measures.
+- Report page: the month bar was off by one (data to June lit up May) and showed one month as two.
+  The "older than the contract's limit" line was grey, and nothing said when freshness could not be
+  checked at all.
+- `governed-report-contract`: valid SQL no longer fails: `EXTRACT(YEAR FROM d)`, `IS DISTINCT FROM`,
+  measures named like `Call Count`, catalogs with a hyphen, described `-- @param` lines.
+- `governed-report-contract`: these now fail, because they break later: an `ORDER BY` that sits only
+  in a window or subquery, `t.*`, a parameter missing from `report.yaml`, a row limit whose `max` is
+  above `max_rows`, a `max_lag` nobody can read, a metric key AppKit rejects.
+- `governed-report-contract`: the command that records who the queries ran as used an endpoint that
+  does not exist.
+- `report-skill-builder`: regenerating with `--force` overwrote evals and descriptions you had tuned.
+  They are kept.
+- `report-skill-builder`: summaries go in single quotes. In double quotes the shell turned `$65M`
+  into `5M`. Parameter defaults in the generated command are quoted too.
+- `report-skill-builder`: a date without quotes in `report.yaml` crashed the runner after every query
+  had run, and a `.DS_Store` in the contract stopped it from starting.
+- `report-to-databricks-app`: the app manifest recorded an absolute path from your machine.
+- The worked example: the bundle now creates its schema, and the README no longer names a stylesheet
+  that is not there.
+
+### Changed
+- `report-to-databricks-app`: apps with `identity: user` blocks are scaffolded with the warehouse
+  auth mode and `sql` user scope that `.obo.sql` queries need.
+- Checked against AppKit 0.117.0. Its query route returns JS numbers since 0.94.1, so the advice about
+  `DECIMAL` and `BIGINT` is new: cast to `STRING` when every digit counts. Metric views still return
+  strings.
+- A chart that cannot load its library shows its rows as a table.
+- Two notes about errors in Databricks' own skills are gone, because Databricks fixed them.
+- README rewritten around what you get.
+- skillskit 0.4 tooling: live evals against a real agent and stricter checks.
+
+### Added
+- Graded quality cases for all three skills.
+- `make check` and CI run the bundled scripts' self-tests and check that the worked example is what
+  the skills generate.
+
 ## [0.2.0] - 2026-08-31
 
 ### Added
@@ -19,7 +81,6 @@ versioning: [SemVer](https://semver.org) on the plugin manifest
 - Findings the new lint gate surfaced in this repo's own scripts, fixed at the source;
   where a rule was wrong for a line it is suppressed there with its reason, never by
   dropping the rule.
-
 
 ## [0.1.1] - 2026-08-16
 

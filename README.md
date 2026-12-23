@@ -2,147 +2,125 @@
   <img src="assets/icon.svg" alt="databricks-skill-to-app icon" width="128"/>
 </p>
 
-# Databricks Skill To App
+# Databricks Skill to App
+
+**Define a report's SQL once, run it as a coding-agent skill, then ship the same queries as a Databricks App.**
+
+[Quick start](#quick-start) · [Skills](#skills) · [Skill or app?](#skill-or-app) · [Worked example](examples/monthly-pnl/) · [Setup prompt](docs/setup-prompt.md)
 
 [![CI](https://github.com/Paldom/databricks-skill-to-app/actions/workflows/ci.yml/badge.svg)](https://github.com/Paldom/databricks-skill-to-app/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![skills.sh](https://skills.sh/b/Paldom/databricks-skill-to-app)](https://skills.sh/Paldom/databricks-skill-to-app)
 
-From a coding-agent skill to a Databricks App, with one governed reporting core.
+📐 **contract** (reviewed SQL, versioned) → 🧠 **report skill** (one HTML page) → 🚀 **Databricks App** (the same query files)
 
 ![An agent in Omnigent running the monthly-pnl report skill: the prompt on the left, result on the right](docs/assets/omnigent-skill-run.png)
 
-Build a report skill with `report-skill-builder` → run it to render the report → iterate →
-ship the same queries as a Databricks App with `report-to-databricks-app`.
+Three [Agent Skills](https://agentskills.io) for data teams whose agents already write report SQL on Databricks. Unity Catalog governs who may read the table; it does not govern how the number in the report got produced. The contract pins that half: one versioned directory of trusted SQL that the skill and the app both read, with a hash check that fails when either copy drifts.
 
-Unity Catalog governs who may read the table; it does not govern how the number in the report
-got produced. The contract pins that half — one versioned directory of trusted SQL both
-consumers read, hash-gated so the build fails when either copy drifts.
+## What you get
 
-Agent Skills for [Claude Code](https://code.claude.com/docs/en/skills) (and any
-[Agent Skills](https://agentskills.io)-compatible tool). Each skill is a folder under
-[`skills/`](skills/) with a single-purpose `SKILL.md`, trigger evals, and optional
-scripts/references — validated on every write, commit, and PR.
+- 📐 **One definition per number.** The skill, the app and a script run the same `.sql` file, so nobody asks which report is right.
+- 🚦 **A gate before the warehouse.** A validator refuses the SQL that quietly breaks reports: a `LIMIT` without an order, per-user rows in a shared cache, a catalog nobody approved.
+- 📊 **A report people read.** Stat cards, charts and tables on one page, with short AI notes marked as such, and failed or stale data flagged instead of hidden.
+- 🚀 **An app without a rewrite.** The queries are copied byte for byte into a Databricks AppKit project, and each keeps the identity it runs as.
+- 🔒 **Drift that fails the build.** One command in CI catches an edited, stale or added query.
 
 ## Quick start
 
-Install with the [skills CLI](https://skills.sh) — auto-detects 70+ agents
-(Claude Code, Codex, Cursor, Copilot, pi, …):
+You need the [Databricks CLI](https://docs.databricks.com/aws/en/dev-tools/cli/install) signed in to a workspace, a SQL warehouse, `python3` 3.10 or newer with PyYAML, and Node.js for the app half.
 
 ```bash
-npx skills add Paldom/databricks-skill-to-app                  # all detected agents
-npx skills add Paldom/databricks-skill-to-app -a codex -a pi   # or target specific agents
+npx skills add Paldom/databricks-skill-to-app
+databricks aitools install
 ```
 
-Or with the [GitHub CLI](https://cli.github.com/manual/gh_skill_install) (≥ 2.90),
-including version-pinned installs from releases:
+The second line installs Databricks' own skills. These three hand over to them for sign-in, metric views, app scaffolding and screen design. Then ask in plain words, or call a skill by name:
 
-```bash
-gh skill install Paldom/databricks-skill-to-app
-gh skill install Paldom/databricks-skill-to-app <skill> --pin <tag>
+```text
+/governed-report-contract set up our monthly P&L over main.finance.pnl_metrics
+/report-skill-builder turn reports/monthly-pnl into a report skill
+/report-to-databricks-app put the monthly P&L in front of the finance team as an app
+why does my report show different revenue than the app?
 ```
 
-Or as a Claude Code plugin:
+They ask which CLI profile to use and never pick one. This is what the contract's gate says about a query that filters on the viewer but is cached for everyone (two of its three findings, paths shortened):
 
-```
-/plugin marketplace add Paldom/databricks-skill-to-app
-/plugin install databricks-skill-to-app@databricks-skill-to-app
-```
-
-Or copy a single skill into a project:
-
-```bash
-git clone https://github.com/Paldom/databricks-skill-to-app.git
-cp -r databricks-skill-to-app/skills/<skill-name> your-project/.claude/skills/
+```text
+ERROR queries/my_accounts.sql [limit-int]: :row_limit caps LIMIT/OFFSET but is BIGINT — Spark requires
+  IntegerType (INVALID_LIMIT_LIKE_EXPRESSION.DATA_TYPE); annotate INT
+ERROR queries/my_accounts.sql [identity-cache]: current_user() makes the result depend on the caller, but
+  this block runs as the service principal with a cache shared by every user — declare identity: user and
+  rename the file to .obo.sql
 ```
 
-Then just describe the task — the skill activates on its description — or invoke it
-explicitly with `/<skill-name>`.
+| Other ways to install | Command |
+| --- | --- |
+| Specific agents | `npx skills add Paldom/databricks-skill-to-app -a codex -a pi` |
+| GitHub CLI 2.90 or newer | `gh skill install Paldom/databricks-skill-to-app` |
+| One skill, pinned to a release | `gh skill install Paldom/databricks-skill-to-app governed-report-contract --pin v0.3.0` |
+| Claude Code plugin | `/plugin marketplace add Paldom/databricks-skill-to-app`, then `/plugin install databricks-skill-to-app@databricks-skill-to-app` |
+| By hand | Copy a folder from [`skills/`](skills/) into your project's `.claude/skills/` |
 
 ## Skills
 
-| Skill | Description |
+| Skill | Use it when | What you get | Try |
+| --- | --- | --- | --- |
+| [`governed-report-contract`](skills/governed-report-contract/) | The same number has to come out everywhere, or a report changed and nobody knows why | `report.yaml` plus one parametric query per block, checked by a script | `validate reports/monthly-pnl and fix whatever fails` |
+| [`report-skill-builder`](skills/report-skill-builder/) | People ask for the same report again and again | A skill named after the report: the pinned contract, a runner, an HTML renderer and its own routing tests | `generate a report skill from reports/monthly-pnl` |
+| [`report-to-databricks-app`](skills/report-to-databricks-app/) | The report has an audience, or the app's SQL no longer matches it | The contract's queries and metric views inside an AppKit app, and a `--check` for CI | `turn reports/monthly-pnl into a databricks app` |
+
+They run in that order: contract, then skill, then app. [docs/setup-prompt.md](docs/setup-prompt.md) is one paste-ready goal for all three, with a gate after each stage.
+
+## The same figures, twice
+
+| The skill renders the contract | The app serves the same queries |
 | --- | --- |
-| [`governed-report-contract`](skills/governed-report-contract/) | Defines and validates the versioned contract — `report.yaml` plus parametric trusted queries and metric-view bindings — that every consumer of a report reads instead of writing its own SQL. |
-| [`report-skill-builder`](skills/report-skill-builder/) | Generates a self-contained report skill from a contract: a Statement Execution runner, a shadcn + ECharts HTML report, and its own evals. |
-| [`report-to-databricks-app`](skills/report-to-databricks-app/) | Materializes the same contract into a Databricks AppKit app — queries copied byte-for-byte, metric views bound, drift gated by a hash manifest. |
+| ![The Monthly P&L report: four stat cards, a gross-margin-by-month area chart and a by-entity table](docs/assets/report-sample.png) | ![The same contract served by a Databricks AppKit app, showing the same figures](docs/assets/app-sample.png) |
 
-They compose into one workflow: **contract → skill → app**. The paste-ready
-[`docs/setup-prompt.md`](docs/setup-prompt.md) runs it end to end. They delegate rather than
-duplicate: `databricks-core` for auth and profile selection, `databricks-apps` for scaffolding,
-`databricks-app-design` for screens, `databricks-metric-views` for the semantic layer.
-
-<table>
-<tr>
-<td width="50%"><img alt="The Monthly P&amp;L report: four stat cards, a gross-margin-by-month area chart and a by-entity table" src="docs/assets/report-sample.png"></td>
-<td width="50%"><img alt="The same contract served by a Databricks AppKit app, showing the same figures" src="docs/assets/app-sample.png"></td>
-</tr>
-<tr>
-<td align="center"><em>The skill renders the contract…</em></td>
-<td align="center"><em>…the app serves the same queries.</em></td>
-</tr>
-</table>
+Both come from the [worked example](examples/monthly-pnl/): synthetic P&L data, a metric view that owns the ratios, the contract, the generated skill, the app's query files, and a bundle that recreates the data. Its report also renders without a workspace, from a saved result.
 
 ## Skill or app?
 
-Use the **skill** while the question is still being discovered — ad-hoc, a handful of users, a
-human reading every output. That phase runs on a tight loop, **describe → generate → inspect →
-refine**, minutes per round, because refining the report means editing instructions rather than
-rebuilding anything. Move to the **app** when the report recurs, the audience grows, or
-the numbers drive decisions that need sign-off. The contract makes that move a copy rather than
-a rewrite, so the skill is not thrown away.
+| Stay with the skill while | Move to the app when |
+| --- | --- |
+| The question is still being discovered | The report recurs |
+| A handful of people use it, and someone reads every output | The audience grows |
+| You change it several times a day: describe, generate, inspect, refine | The numbers drive decisions that need sign-off |
 
-## The natural-language option
+Refining a skill means editing instructions, so a round takes minutes. The contract then makes the move to an app a copy rather than a rewrite, and the skill is not thrown away.
 
-A report answers the questions you already knew to ask. For the rest, the contract can bind a
-Genie Agent — `genie.space_id` plus `trust`, where the validator rejects any value but
-`generated`. A Genie Agent's `example_question_sqls` *guide* SQL generation without constraining
-it, so its answers are a different trust class from the contract's certified blocks and have to
-be labelled that way wherever the two appear side by side. Authoring or tuning the agent is
-`databricks-genie-agents`; open-ended "ask Genie" across the workspace is
-`databricks-data-discovery`. This repo pins only the binding and the trust boundary.
+## Where Genie fits
+
+A report answers the questions you already knew to ask. For the rest, the contract can name a Genie Agent (`genie.space_id`), and the validator accepts only `trust: generated` for it. Example queries guide the SQL a Genie Agent writes without constraining it, so its answers must be labelled apart from the contract's reviewed blocks wherever the two appear together. Building the agent itself belongs to Databricks' `databricks-genie-agents` skill.
 
 ## Governing the generated skill
 
-A report skill reads governed data, so treat it as software rather than as a prompt. The
-generator gives you three of the pieces: the contract copied in under a SHA-256 manifest the
-runner verifies *before* it queries, trigger evals, and a `--check` drift gate for CI. The rest
-stays yours — keeping the skill in git behind pull requests, pinning the model version, and
-shipping it as one versioned DAB, as the [worked example](examples/monthly-pnl/) does.
+A report skill reads governed data, so treat it as software and not as a prompt. The generator gives you the contract under a SHA-256 manifest that the runner checks before it queries, routing tests, and a drift check for CI. The rest is yours: keep the skill in git behind pull requests, pin the model version, and ship it as one versioned bundle.
+
+## Limits
+
+- The contract is a convention of this repo, not a Databricks feature. It reuses AppKit's file formats, so there is nothing to convert.
+- It pins the query, not the data. Someone can still redefine the metric view or load late, which is why every report carries a freshness check.
+- The validator reads SQL with patterns, not a parser. It sees that a `LIMIT` has an `ORDER BY`, not that the order is complete.
+- Plots load ECharts from a CDN. Without a network the page shows each chart's rows as a table.
+- The example ran against a real workspace in August 2026. The AppKit and CLI details were checked again in December 2026 against AppKit 0.117.0 and CLI 1.26.0, from their published packages and docs, without a new deployment. AppKit releases almost daily.
+- For a managed dashboard, use Databricks AI/BI dashboards. This is for reports an agent runs and apps you own.
 
 ## Repository structure
 
 ```
-skills/                  # distributed skills, one folder per skill (SKILL.md + evals/ + scripts/)
-examples/monthly-pnl/    # worked example: semantic layer + contract + report skill + app + DAB
-docs/                    # skill-authoring guide, eval methodology, setup prompt, deployment guide
-scripts/                 # deterministic validator used by hooks and CI
-skills.sh.json           # skills.sh repo-page customization (groupings)
-.claude/                 # agentic dev setup: hooks + bundled add-skill / publish-repo skills
-.claude-plugin/          # plugin + marketplace manifests (makes this repo installable)
-.local/                  # gitignored working area: sources, research, PROMPT.md (see below)
+skills/                  # the three skills: SKILL.md, evals/, scripts/, references/, assets/
+examples/monthly-pnl/    # worked example: data, metric view, contract, report skill, app files, bundle
+docs/                    # setup prompt, authoring guide, eval method, README standard, deployment
+scripts/                 # the gate: validator, eval scorer, live-eval harness
 ```
 
-## Working on this repo with an agent
+Agent instructions are in [AGENTS.md](AGENTS.md), and `make check` runs the full gate, as CI does on every PR.
 
-This repo is agent-native: canonical agent instructions live in
-[AGENTS.md](AGENTS.md) (CLAUDE.md imports it), hooks validate every `SKILL.md` on
-write, `make check` runs the full validator, and CI enforces the same gate on every
-PR. The bundled `add-skill` skill walks the eval-first authoring workflow described
-in [docs/skill-authoring.md](docs/skill-authoring.md). Maintainers drive sessions
-with their own (gitignored, personal) `.local/PROMPT.md` goal prompt.
+## Contributing and support
 
-## Contributing
-
-Contributions welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the skill-proposal
-process, the authoring workflow, and the PR checklist. Please note the
-[Code of Conduct](CODE_OF_CONDUCT.md).
-
-## Support
-
-Questions, ideas, or something not working? Start with [SUPPORT.md](SUPPORT.md) —
-bugs and skill proposals have [issue templates](../../issues/new/choose), and
-security concerns go through [SECURITY.md](SECURITY.md) (never a public issue).
+Contributions are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) has the skill-proposal process and the PR checklist, and the [Code of Conduct](CODE_OF_CONDUCT.md) applies. Questions go to [SUPPORT.md](SUPPORT.md), bugs and proposals to the [issue templates](../../issues/new/choose), security problems privately as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 

@@ -1,7 +1,7 @@
 {
   "contract": "monthly-pnl",
   "contract_version": "1.0.0",
-  "source": "/Users/dpal/skills/databricks-skill-to-app/examples/monthly-pnl/reports/monthly-pnl",
+  "source": "../reports/monthly-pnl",
   "files": {
     "queries/data_watermark.sql": "de167e0ef8969246c3c80abc24de0fcac3032aa6aab8e7ff9f9ff466a469c8f5",
     "queries/margin_trend.sql": "1afd8b1a9fd2cb46bb0053a688c85fb37b68937803f7cbd7e1b2fc36ddccc1a7",

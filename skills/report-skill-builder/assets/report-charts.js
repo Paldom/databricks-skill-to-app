@@ -14,7 +14,7 @@
  */
 (function () {
   var slot = document.getElementById("chart-data");
-  if (!slot || !window.echarts) return;   // fallback text stays in place
+  if (!slot || !window.echarts) return;   // the fallback table stays in place
 
   var specs;
   try {
@@ -33,10 +33,13 @@
   var textStyle = { fontFamily: "ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Arial" };
 
   function baseOption(spec) {
+    var many = spec.series.length > 1;   // one series is named by the card title already
     return {
       animation: false,
+      aria: { enabled: true, label: { data: { maxCount: 50 } } },   // reads the values out
       textStyle: textStyle,
-      grid: { left: 8, right: 16, top: 12, bottom: 8, containLabel: true },
+      legend: { show: many, top: 0, left: 0, textStyle: { color: INK, fontSize: 14 } },
+      grid: { left: 8, right: 16, top: many ? 40 : 12, bottom: 8, containLabel: true },
       tooltip: {
         trigger: "axis",
         backgroundColor: CARD,

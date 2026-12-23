@@ -29,6 +29,8 @@ jobs:
           python3 scripts/test_live_evals.py
       - name: Install dev tooling
         run: pip install --quiet -r requirements-dev.txt
+      - name: Self-check the bundled scripts and the worked example
+        run: make selftest
       # Same pinned ruff as .pre-commit-config.yaml and requirements-dev.txt, so a
       # clean commit hook cannot mean a red CI.
       - name: Lint and format check (ruff)

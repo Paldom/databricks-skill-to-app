@@ -1,4 +1,4 @@
-.PHONY: check validate lint evals test hooks live release-check
+.PHONY: check validate lint evals test selftest hooks live release-check
 
 ## check: run every quality gate (what CI runs)
 check: validate lint evals test
@@ -24,11 +24,31 @@ lint:
 evals:
 	python3 scripts/run_evals.py
 
-## test: self-checks for the scorer and the security rules
-test:
+## test: self-checks for the scorer, the security rules and the bundled scripts
+test: selftest
 	python3 scripts/test_run_evals.py
 	python3 scripts/test_validate_skills.py
 	python3 scripts/test_live_evals.py
+
+## selftest: the scripts the skills ship still work, and the worked example is their output
+#  Needs PyYAML, as the skills do; requirements-dev.txt brings it. The ERROR and DRIFT
+#  lines are refusals the self-tests provoke on purpose: the exit code is the verdict.
+ASSETS = skills/report-skill-builder/assets
+EXAMPLE = examples/monthly-pnl
+SAMPLE_SKILL = $(EXAMPLE)/generated-skill/monthly-pnl
+selftest:
+	python3 skills/governed-report-contract/scripts/validate_contract.py --selftest
+	python3 skills/report-skill-builder/scripts/new_report_skill.py --selftest
+	python3 $(ASSETS)/run_report.py --selftest
+	python3 $(ASSETS)/render_report.py --selftest
+	python3 skills/report-to-databricks-app/scripts/materialize_app.py --selftest
+	python3 skills/governed-report-contract/scripts/validate_contract.py $(EXAMPLE)/reports/monthly-pnl
+	python3 skills/report-to-databricks-app/scripts/materialize_app.py --contract $(EXAMPLE)/reports/monthly-pnl --app $(EXAMPLE)/app --check
+	cmp $(ASSETS)/run_report.py $(SAMPLE_SKILL)/scripts/run_report.py
+	cmp $(ASSETS)/render_report.py $(SAMPLE_SKILL)/scripts/render_report.py
+	cmp $(ASSETS)/report.css $(SAMPLE_SKILL)/assets/report.css
+	cmp $(ASSETS)/report-template.html $(SAMPLE_SKILL)/assets/report-template.html
+	cmp $(ASSETS)/report-charts.js $(SAMPLE_SKILL)/assets/report-charts.js
 
 ## live: measure every skill against a real agent — routing, then outcome
 #  Needs a logged-in `claude` CLI and spends quota, so it is never part of `check`
